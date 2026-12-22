@@ -93,6 +93,40 @@ export interface ContextMeta {
   surrounding_paragraphs_used: number;
 }
 
+export type BuiltInStyleName =
+  | "Normal"
+  | "Title"
+  | "Subtitle"
+  | "Heading1"
+  | "Heading2"
+  | "Heading3"
+  | "Heading4"
+  | "Heading5"
+  | "Heading6"
+  | "Heading7"
+  | "Heading8"
+  | "Heading9"
+  | "Quote"
+  | "IntenseQuote"
+  | "Caption"
+  | "NoSpacing"
+  | "ListParagraph"
+  | "Strong"
+  | "Emphasis";
+export type AlignmentName = "left" | "center" | "right" | "justified";
+
+export interface FormattingSpec {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  style?: BuiltInStyleName;
+  alignment?: AlignmentName;
+  font_name?: string;
+  font_size?: number;
+  font_color?: string;
+}
+
 export interface EditProposal {
   id: string;
   target_scope: TargetScope;
@@ -100,6 +134,7 @@ export interface EditProposal {
   proposed_text: string;
   rationale: string;
   mode_hint: ModeHint;
+  formatting?: FormattingSpec;
 }
 
 export type ProposalState =

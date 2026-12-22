@@ -394,6 +394,7 @@ export default function App() {
                   proposed_text: event.proposed_text,
                   rationale: event.rationale,
                   mode_hint: event.mode_hint,
+                  formatting: event.formatting,
                   state: "pending",
                 };
                 updateMessage(assistantId, (message) => ({

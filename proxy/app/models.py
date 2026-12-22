@@ -16,6 +16,28 @@ TargetScope = Literal[
 ]
 ModeHint = Literal["track_changes", "comments", "diff_preview"]
 FallbackMode = Literal["none", "cursor_paragraph", "full_document"]
+BuiltInStyleName = Literal[
+    "Normal",
+    "Title",
+    "Subtitle",
+    "Heading1",
+    "Heading2",
+    "Heading3",
+    "Heading4",
+    "Heading5",
+    "Heading6",
+    "Heading7",
+    "Heading8",
+    "Heading9",
+    "Quote",
+    "IntenseQuote",
+    "Caption",
+    "NoSpacing",
+    "ListParagraph",
+    "Strong",
+    "Emphasis",
+]
+AlignmentName = Literal["left", "center", "right", "justified"]
 
 ParagraphText = Annotated[str, StringConstraints(max_length=20_000)]
 
@@ -101,6 +123,38 @@ class ProviderModelsRequest(BaseModel):
     keep_existing_key: bool = False
 
 
+class FormattingSpec(BaseModel):
+    """Optional text/paragraph appearance changes; never table layout or structure."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bold: bool | None = None
+    italic: bool | None = None
+    underline: bool | None = None
+    strikethrough: bool | None = None
+    style: BuiltInStyleName | None = None
+    alignment: AlignmentName | None = None
+    font_name: str | None = Field(default=None, max_length=100)
+    font_size: float | None = Field(default=None, ge=4, le=400)
+    font_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+
+    @field_validator("font_name")
+    @classmethod
+    def require_visible_font_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("font_name must contain visible text")
+        return cleaned
+
+    @model_validator(mode="after")
+    def require_at_least_one_property(self) -> "FormattingSpec":
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("formatting must include at least one formatting property")
+        return self
+
+
 class EditProposal(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -109,6 +163,7 @@ class EditProposal(BaseModel):
     proposed_text: str = Field(max_length=40_000)
     rationale: str = Field(min_length=1, max_length=2_000)
     mode_hint: ModeHint = "diff_preview"
+    formatting: FormattingSpec | None = None
 
     @field_validator("rationale")
     @classmethod

@@ -1,4 +1,5 @@
-import type { ContextSnapshot, EditProposal } from "../types";
+import type { AlignmentName, ContextSnapshot, EditProposal, FormattingSpec } from "../types";
+import { describeFormatting } from "../lib/format";
 import { isWordApiSupported } from "./capabilities";
 import {
   canonicalText,
@@ -56,6 +57,17 @@ export function isHeadingStyleName(style: string | undefined): boolean {
 
 export function isMultiCellTableRange(inTable: boolean, inSingleCell: boolean): boolean {
   return inTable && !inSingleCell;
+}
+
+const WORD_ALIGNMENT: Record<AlignmentName, "Left" | "Centered" | "Right" | "Justified"> = {
+  left: "Left",
+  center: "Centered",
+  right: "Right",
+  justified: "Justified",
+};
+
+export function hasFormatting(formatting: FormattingSpec | undefined): boolean {
+  return describeFormatting(formatting).length > 0;
 }
 
 function wordErrorDetail(error: unknown): string {
@@ -153,10 +165,22 @@ async function findUniqueSearchRange(
 
 function commentBody(proposal: EditProposal): string {
   const proposed = canonicalText(proposal.proposed_text).trim();
-  const rewrite = proposed
-    ? `Suggested rewrite:\n${proposed}`
-    : "Suggested action: Delete this text.";
-  return `${rewrite}\n\nRationale: ${proposal.rationale.trim()}`;
+  const formatting = describeFormatting(proposal.formatting);
+  const formattingLine = formatting.length > 0 ? `Suggested formatting: ${formatting.join(", ")}` : "";
+  const unchanged = proposed.length > 0 && matchKey(proposed) === matchKey(proposal.original_excerpt);
+
+  let action: string;
+  if (!proposed) {
+    action = "Suggested action: Delete this text.";
+  } else if (unchanged && formattingLine) {
+    action = formattingLine;
+  } else {
+    action = `Suggested rewrite:\n${proposed}`;
+    if (formattingLine) {
+      action = `${action}\n\n${formattingLine}`;
+    }
+  }
+  return `${action}\n\nRationale: ${proposal.rationale.trim()}`;
 }
 
 export function buildCommentText(proposal: EditProposal): string {
@@ -225,6 +249,10 @@ export async function applyProposal(
     throw new DocumentEditError("DOCUMENT_CHANGED", "The suggestion did not contain a target excerpt. Nothing was changed.");
   }
   const excerptKey = matchKey(excerpt);
+  const formatting = proposal.formatting;
+  const formattingRequested = hasFormatting(formatting);
+  const formattingOnly =
+    !isInsertion && formattingRequested && matchKey(replacement) === excerptKey;
 
   try {
     return await Word.run(async (context) => {
@@ -290,6 +318,44 @@ export async function applyProposal(
           }
         }
         return { range: await findUniqueSearchRange(context, document.body, excerpt, snapshot), target: "search" };
+      };
+
+      const applyFormattingToRange = async (range: Word.Range | null | undefined): Promise<void> => {
+        if (!range || !formatting) {
+          return;
+        }
+        if (formatting.style && isWordApiSupported("1.3")) {
+          range.styleBuiltIn = formatting.style;
+        }
+        if (typeof formatting.bold === "boolean") {
+          range.font.bold = formatting.bold;
+        }
+        if (typeof formatting.italic === "boolean") {
+          range.font.italic = formatting.italic;
+        }
+        if (typeof formatting.underline === "boolean") {
+          range.font.underline = formatting.underline ? "Single" : "None";
+        }
+        if (typeof formatting.strikethrough === "boolean") {
+          range.font.strikeThrough = formatting.strikethrough;
+        }
+        if (typeof formatting.font_size === "number") {
+          range.font.size = formatting.font_size;
+        }
+        if (formatting.font_name) {
+          range.font.name = formatting.font_name;
+        }
+        if (formatting.font_color) {
+          range.font.color = formatting.font_color;
+        }
+        if (formatting.alignment) {
+          const paragraphs = range.paragraphs;
+          paragraphs.load("alignment");
+          await context.sync();
+          for (const paragraph of paragraphs.items) {
+            paragraph.alignment = WORD_ALIGNMENT[formatting.alignment];
+          }
+        }
       };
 
       let targetRange: Word.Range | null = null;
@@ -404,10 +470,16 @@ export async function applyProposal(
       }
 
       if (!trackChanges) {
+        if (formattingOnly) {
+          await applyFormattingToRange(targetRange);
+          await context.sync();
+          return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
+        }
         const insertedRange = targetRange.insertText(effectiveText, Word.InsertLocation.replace);
         if (normalizeInsertedStyle && insertedRange && isWordApiSupported("1.3")) {
           insertedRange.styleBuiltIn = "Normal";
         }
+        await applyFormattingToRange(insertedRange);
         await context.sync();
         return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
       }
@@ -426,11 +498,17 @@ export async function applyProposal(
           await context.sync();
           changedTrackingMode = true;
         }
-        const insertedRange = targetRange.insertText(effectiveText, Word.InsertLocation.replace);
-        if (normalizeInsertedStyle && insertedRange && isWordApiSupported("1.3")) {
-          insertedRange.styleBuiltIn = "Normal";
+        if (formattingOnly) {
+          await applyFormattingToRange(targetRange);
+          await context.sync();
+        } else {
+          const insertedRange = targetRange.insertText(effectiveText, Word.InsertLocation.replace);
+          if (normalizeInsertedStyle && insertedRange && isWordApiSupported("1.3")) {
+            insertedRange.styleBuiltIn = "Normal";
+          }
+          await applyFormattingToRange(insertedRange);
+          await context.sync();
         }
-        await context.sync();
       } finally {
         if (changedTrackingMode && previousMode) {
           try {

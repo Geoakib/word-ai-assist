@@ -1,7 +1,10 @@
 import type {
+  AlignmentName,
   ApplyMode,
+  BuiltInStyleName,
   ContextMeta,
   ContextStats,
+  FormattingSpec,
   ScopeMode,
   TargetScope,
 } from "../types";
@@ -43,6 +46,70 @@ export const MODE_HINT_LABELS: Record<ApplyMode, string> = {
   comments: "Comment hint",
   diff_preview: "Diff preview hint",
 };
+
+export const BUILT_IN_STYLE_LABELS: Record<BuiltInStyleName, string> = {
+  Normal: "Normal",
+  Title: "Title",
+  Subtitle: "Subtitle",
+  Heading1: "Heading 1",
+  Heading2: "Heading 2",
+  Heading3: "Heading 3",
+  Heading4: "Heading 4",
+  Heading5: "Heading 5",
+  Heading6: "Heading 6",
+  Heading7: "Heading 7",
+  Heading8: "Heading 8",
+  Heading9: "Heading 9",
+  Quote: "Quote",
+  IntenseQuote: "Intense Quote",
+  Caption: "Caption",
+  NoSpacing: "No Spacing",
+  ListParagraph: "List Paragraph",
+  Strong: "Strong",
+  Emphasis: "Emphasis",
+};
+
+export const ALIGNMENT_LABELS: Record<AlignmentName, string> = {
+  left: "Left",
+  center: "Center",
+  right: "Right",
+  justified: "Justified",
+};
+
+export function describeFormatting(formatting: FormattingSpec | undefined): string[] {
+  if (!formatting) {
+    return [];
+  }
+  const labels: string[] = [];
+  if (typeof formatting.bold === "boolean") {
+    labels.push(formatting.bold ? "Bold" : "Not bold");
+  }
+  if (typeof formatting.italic === "boolean") {
+    labels.push(formatting.italic ? "Italic" : "Not italic");
+  }
+  if (typeof formatting.underline === "boolean") {
+    labels.push(formatting.underline ? "Underline" : "No underline");
+  }
+  if (typeof formatting.strikethrough === "boolean") {
+    labels.push(formatting.strikethrough ? "Strikethrough" : "No strikethrough");
+  }
+  if (formatting.style) {
+    labels.push(`Style: ${BUILT_IN_STYLE_LABELS[formatting.style] ?? formatting.style}`);
+  }
+  if (formatting.alignment) {
+    labels.push(`Alignment: ${ALIGNMENT_LABELS[formatting.alignment] ?? formatting.alignment}`);
+  }
+  if (formatting.font_name) {
+    labels.push(`Font: ${formatting.font_name}`);
+  }
+  if (typeof formatting.font_size === "number") {
+    labels.push(`Font size: ${formatting.font_size} pt`);
+  }
+  if (formatting.font_color) {
+    labels.push(`Color: ${formatting.font_color.toUpperCase()}`);
+  }
+  return labels;
+}
 
 export function formatCount(value: number): string {
   return new Intl.NumberFormat("en-US").format(value);

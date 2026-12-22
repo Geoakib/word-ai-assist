@@ -1,4 +1,5 @@
-import type { ApplyMode, ChatMessage, ProposalRecord, ScopeMode } from "../types";
+import type { ApplyMode, ChatMessage, FormattingSpec, ProposalRecord, ScopeMode } from "../types";
+import { ALIGNMENT_LABELS, BUILT_IN_STYLE_LABELS } from "./format";
 
 export const SESSION_STORAGE_KEY = "word-ai-assist.session.v1";
 export const MAX_SERIALIZED_SESSION_CHARS = 1_500_000;
@@ -20,6 +21,56 @@ const PROPOSAL_STATES = new Set([
   "rejected",
   "error",
 ]);
+
+function normalizeFormatting(raw: unknown): FormattingSpec | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const input = raw as Record<string, unknown>;
+  const formatting: FormattingSpec = {};
+  if (typeof input.bold === "boolean") {
+    formatting.bold = input.bold;
+  }
+  if (typeof input.italic === "boolean") {
+    formatting.italic = input.italic;
+  }
+  if (typeof input.underline === "boolean") {
+    formatting.underline = input.underline;
+  }
+  if (typeof input.strikethrough === "boolean") {
+    formatting.strikethrough = input.strikethrough;
+  }
+  if (
+    typeof input.style === "string" &&
+    Object.prototype.hasOwnProperty.call(BUILT_IN_STYLE_LABELS, input.style)
+  ) {
+    formatting.style = input.style as FormattingSpec["style"];
+  }
+  if (
+    typeof input.alignment === "string" &&
+    Object.prototype.hasOwnProperty.call(ALIGNMENT_LABELS, input.alignment)
+  ) {
+    formatting.alignment = input.alignment as FormattingSpec["alignment"];
+  }
+  if (typeof input.font_name === "string") {
+    const fontName = input.font_name.trim().slice(0, 100);
+    if (fontName) {
+      formatting.font_name = fontName;
+    }
+  }
+  if (
+    typeof input.font_size === "number" &&
+    Number.isFinite(input.font_size) &&
+    input.font_size >= 4 &&
+    input.font_size <= 400
+  ) {
+    formatting.font_size = input.font_size;
+  }
+  if (typeof input.font_color === "string" && /^#[0-9a-f]{6}$/i.test(input.font_color)) {
+    formatting.font_color = input.font_color;
+  }
+  return Object.keys(formatting).length > 0 ? formatting : undefined;
+}
 
 function normalizeProposal(raw: unknown, hasSnapshot: boolean): ProposalRecord | null {
   if (!raw || typeof raw !== "object") {
@@ -45,6 +96,7 @@ function normalizeProposal(raw: unknown, hasSnapshot: boolean): ProposalRecord |
       proposal.mode_hint === "comments" || proposal.mode_hint === "diff_preview" || proposal.mode_hint === "track_changes"
         ? proposal.mode_hint
         : "diff_preview",
+    formatting: normalizeFormatting(proposal.formatting),
     state: state as ProposalRecord["state"],
     error: typeof proposal.error === "string" ? proposal.error : undefined,
     errorCode: typeof proposal.errorCode === "string" ? proposal.errorCode : undefined,

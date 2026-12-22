@@ -127,6 +127,53 @@ describe("ProposalCard modes and actions", () => {
     expect(inlineAfter?.textContent).toBe("T2Table Sex Distribution of respondents");
   });
 
+  it("shows formatting badges and a formatting-only note without marking unchanged text as removed", () => {
+    const { onApply, container } = renderProposal({
+      original_excerpt: "1. = Household Resident",
+      proposed_text: "1. = Household Resident",
+      formatting: { bold: true, style: "Heading2", alignment: "center" },
+    });
+    const formatting = screen.getByLabelText("Formatting changes");
+    expect(formatting.textContent).toContain("Bold");
+    expect(formatting.textContent).toContain("Style: Heading 2");
+    expect(formatting.textContent).toContain("Alignment: Center");
+    expect(screen.getByText("Text unchanged — only formatting will be applied.")).toBeTruthy();
+    expect(container.querySelector("del")).toBeNull();
+    const accept = screen.getByRole("button", { name: /^Accept$/ });
+    expect(accept.getAttribute("title")).toContain("apply the formatting changes");
+    fireEvent.click(accept);
+    expect(onApply).toHaveBeenCalledWith(false);
+  });
+
+  it("explains formatting-only suggestions in Comment only mode", () => {
+    renderProposal(
+      {
+        original_excerpt: "The old sentence.",
+        proposed_text: "The old sentence.",
+        formatting: { italic: true },
+      },
+      "comments",
+    );
+    expect(screen.getByText(/Comment only describes this formatting/)).toBeTruthy();
+    const accept = screen.getByRole("button", { name: /Accept/ });
+    expect(accept.getAttribute("title")).toContain("describing the formatting suggestion");
+  });
+
+  it("shows formatting badges alongside a text change and formatting-specific result text", () => {
+    renderProposal({ formatting: { bold: true } });
+    expect(screen.getByLabelText("Formatting changes").textContent).toContain("Bold");
+    expect(screen.queryByText(/Text unchanged/)).toBeNull();
+    cleanup();
+
+    renderProposal({
+      original_excerpt: "The old sentence.",
+      proposed_text: "The old sentence.",
+      formatting: { bold: true },
+      state: "applied",
+    });
+    expect(screen.getByText("Formatting applied to the document.")).toBeTruthy();
+  });
+
   it("does not duplicate the comment action in Comment only mode", () => {
     renderProposal({}, "comments");
     expect(screen.queryByRole("button", { name: /Apply as Comment/ })).toBeNull();

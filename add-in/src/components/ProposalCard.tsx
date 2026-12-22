@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 
 import { applyModeUnavailableReason, type WordCapabilities } from "../office/capabilities";
 import { isInsertionScope } from "../office/appliers";
-import { MODE_HINT_LABELS, TARGET_SCOPE_LABELS } from "../lib/format";
+import { matchKey } from "../office/text";
+import { describeFormatting, MODE_HINT_LABELS, TARGET_SCOPE_LABELS } from "../lib/format";
 import type { ApplyMode, ProposalRecord } from "../types";
 import { DiffView } from "./DiffView";
 
@@ -72,6 +73,11 @@ export function ProposalCard({
 
   const isInsertion = isInsertionScope(proposal.target_scope);
   const commentMode = applyMode === "comments";
+  const formattingLabels = describeFormatting(proposal.formatting);
+  const formattingOnly =
+    !isInsertion &&
+    formattingLabels.length > 0 &&
+    matchKey(proposal.original_excerpt) === matchKey(effectiveProposedText);
   const insertionBlockedByCommentMode = isInsertion && commentMode;
   const permanentTableError = proposal.state === "error" && proposal.errorCode === "TABLE_SELECTION";
   const canApply = capabilities.hostDetected;
@@ -93,11 +99,15 @@ export function ProposalCard({
     ? "This selection spans multiple table cells; select one cell and run the request again."
     : insertionBlockedByCommentMode
       ? "Comment only cannot insert new text. Switch Apply mode to Track Changes or Diff Preview."
-      : isInsertion
-        ? "Accept and insert this generated content into the document"
-        : commentMode
-          ? "Accept and add a Word comment without changing the original text"
-          : "Accept and replace the verified target text in Word";
+      : formattingOnly
+        ? commentMode
+          ? "Accept and add a Word comment describing the formatting suggestion without changing the document"
+          : "Accept and apply the formatting changes in Word without changing the text"
+        : isInsertion
+          ? "Accept and insert this generated content into the document"
+          : commentMode
+            ? "Accept and add a Word comment without changing the original text"
+            : "Accept and replace the verified target text in Word";
 
   useEffect(() => {
     const wasActionable = previousActionable.current;
@@ -154,6 +164,27 @@ export function ProposalCard({
 
       <p className="proposal-rationale">{proposal.rationale}</p>
 
+      {formattingLabels.length > 0 ? (
+        <div className="proposal-formatting" aria-label="Formatting changes">
+          <span className="proposal-formatting-label">Formatting:</span>
+          <span className="proposal-formatting-list">
+            {formattingLabels.map((label) => (
+              <span key={label} className="badge badge-format">
+                {label}
+              </span>
+            ))}
+          </span>
+        </div>
+      ) : null}
+
+      {formattingOnly ? (
+        <p className="proposal-formatting-note">
+          {commentMode
+            ? "Text unchanged — Comment only describes this formatting without changing the document."
+            : "Text unchanged — only formatting will be applied."}
+        </p>
+      ) : null}
+
       {editing ? (
         <div className="proposal-editor-wrap">
           <textarea
@@ -186,17 +217,24 @@ export function ProposalCard({
           {proposal.tracked
             ? isInsertion
               ? "New content inserted with Track Changes. Accept or reject the insertion in Word's Review tab."
-              : "Replacement applied with Track Changes. Accept or reject the revision in Word's Review tab."
+              : formattingOnly
+                ? "Formatting applied with Track Changes. Accept or reject the formatting revision in Word's Review tab."
+                : "Replacement applied with Track Changes. Accept or reject the revision in Word's Review tab."
             : isInsertion
               ? "New content inserted into the document."
-              : "Replacement applied to the document."}
+              : formattingOnly
+                ? "Formatting applied to the document."
+                : "Replacement applied to the document."}
         </p>
       ) : null}
 
       {proposal.state === "commented" ? (
         <p className="proposal-result proposal-result-success">
           <Check size={14} aria-hidden="true" />
-          Word comment inserted. The original prose was left untouched.
+          Word comment inserted.
+          {formattingOnly
+            ? " It describes the formatting suggestion; the original prose was left untouched."
+            : " The original prose was left untouched."}
         </p>
       ) : null}
 

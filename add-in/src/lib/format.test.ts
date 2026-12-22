@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { applyOptionsForMode, describeContextMeta, describePendingContext } from "./format";
+import { applyOptionsForMode, describeContextMeta, describeFormatting, describePendingContext } from "./format";
 import type { ContextMeta, ContextStats } from "../types";
 
 const baseMeta: ContextMeta = {
@@ -74,5 +74,33 @@ describe("context labels", () => {
     expect(applyOptionsForMode("comments")).toEqual({ asComment: true });
     expect(applyOptionsForMode("diff_preview", true)).toEqual({ asComment: true });
     expect(applyOptionsForMode("track_changes", true)).toEqual({ asComment: true });
+  });
+
+  it("describes formatting properties as readable badges", () => {
+    expect(describeFormatting(undefined)).toEqual([]);
+    expect(describeFormatting({})).toEqual([]);
+    expect(
+      describeFormatting({
+        bold: true,
+        italic: false,
+        underline: true,
+        strikethrough: false,
+        style: "Heading2",
+        alignment: "center",
+        font_name: "Calibri",
+        font_size: 11.5,
+        font_color: "#ff0000",
+      }),
+    ).toEqual([
+      "Bold",
+      "Not italic",
+      "Underline",
+      "No strikethrough",
+      "Style: Heading 2",
+      "Alignment: Center",
+      "Font: Calibri",
+      "Font size: 11.5 pt",
+      "Color: #FF0000",
+    ]);
   });
 });

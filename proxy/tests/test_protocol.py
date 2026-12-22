@@ -300,6 +300,88 @@ def test_finalize_keeps_insertion_whose_content_equals_its_anchor() -> None:
     assert records[0].proposed_text == "Repeat this sentence."
 
 
+def test_parse_envelope_accepts_formatting_actions() -> None:
+    envelope = {
+        "summary": "Formatted a heading and emphasized one sentence.",
+        "proposals": [
+            {
+                "target_scope": "paragraph",
+                "original_excerpt": "1. = Household Resident",
+                "proposed_text": "1. = Household Resident",
+                "rationale": "Makes this header bold and centered.",
+                "mode_hint": "diff_preview",
+                "formatting": {
+                    "bold": True,
+                    "style": "Heading2",
+                    "alignment": "center",
+                },
+            },
+            {
+                "target_scope": "selection",
+                "original_excerpt": "The old sentence.",
+                "proposed_text": "The clearer sentence.",
+                "rationale": "Clarifies wording and italicizes the revision.",
+                "mode_hint": "track_changes",
+                "formatting": {"italic": True, "font_size": 11.5},
+            },
+        ],
+    }
+    parsed = parse_envelope(json.dumps(envelope))
+    first = parsed.proposals[0].formatting
+    assert first is not None
+    assert first.bold is True
+    assert first.style == "Heading2"
+    assert first.alignment == "center"
+    second = parsed.proposals[1].formatting
+    assert second is not None
+    assert second.italic is True
+    assert second.font_size == 11.5
+
+
+def test_parse_envelope_rejects_invalid_formatting_fields() -> None:
+    base = {
+        "target_scope": "selection",
+        "original_excerpt": "The old sentence.",
+        "proposed_text": "The old sentence.",
+        "rationale": "Format change.",
+        "mode_hint": "diff_preview",
+    }
+    invalid_values = [
+        {},
+        {"style": "NotAWordStyle"},
+        {"alignment": "justify"},
+        {"font_color": "red"},
+        {"font_color": "#12345"},
+        {"font_size": 2},
+        {"font_size": 500},
+        {"font_name": "   "},
+        {"unknown": True},
+    ]
+    for formatting in invalid_values:
+        envelope = sample_envelope()
+        envelope["proposals"][0] = {**base, "formatting": formatting}
+        with pytest.raises(ProposalFormatError):
+            parse_envelope(json.dumps(envelope))
+
+
+def test_finalize_preserves_formatting_only_noop_and_propagates_formatting() -> None:
+    envelope = sample_envelope()
+    envelope["proposals"][0] = {
+        "target_scope": "selection",
+        "original_excerpt": "The old sentence.",
+        "proposed_text": "The old sentence.",
+        "rationale": "Makes the sentence bold.",
+        "mode_hint": "diff_preview",
+        "formatting": {"bold": True, "underline": True},
+    }
+    records, dropped = finalize_envelope(parse_envelope(json.dumps(envelope)), "abcd1234efgh")
+    assert dropped == 0
+    assert len(records) == 1
+    assert records[0].formatting is not None
+    assert records[0].formatting.bold is True
+    assert records[0].formatting.underline is True
+
+
 def test_finalize_drops_noops_and_duplicates_and_assigns_stable_ids() -> None:
     envelope = sample_envelope()
     envelope["proposals"].append(

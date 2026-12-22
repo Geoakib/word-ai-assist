@@ -6,6 +6,7 @@ import {
   boundarySearchSegment,
   buildCommentText,
   DocumentEditError,
+  hasFormatting,
   isHeadingStyleName,
   isInsertionScope,
   isMultiCellTableRange,
@@ -48,6 +49,32 @@ describe("comment drafting", () => {
   it("normalizes CRLF in proposed text", () => {
     const text = buildCommentText({ ...proposal, proposed_text: "First paragraph.\r\n\r\nSecond paragraph." });
     expect(text).toContain("First paragraph.\n\nSecond paragraph.");
+  });
+
+  it("describes formatting-only suggestions without repeating unchanged text", () => {
+    const text = buildCommentText({
+      ...proposal,
+      proposed_text: proposal.original_excerpt,
+      formatting: { bold: true, style: "Heading2", alignment: "center" },
+    });
+    expect(text).toContain("Suggested formatting: Bold, Style: Heading 2, Alignment: Center");
+    expect(text).not.toContain("Suggested rewrite:");
+    expect(text).toContain("Rationale: Removes redundancy.");
+  });
+
+  it("includes formatting alongside a rewritten text suggestion", () => {
+    const text = buildCommentText({
+      ...proposal,
+      formatting: { italic: true, font_size: 11.5, font_color: "#ff0000" },
+    });
+    expect(text).toContain("Suggested rewrite:\nThe system is fast and responsive.");
+    expect(text).toContain("Suggested formatting: Italic, Font size: 11.5 pt, Color: #FF0000");
+  });
+
+  it("detects empty and non-empty formatting specs", () => {
+    expect(hasFormatting(undefined)).toBe(false);
+    expect(hasFormatting({})).toBe(false);
+    expect(hasFormatting({ bold: true })).toBe(true);
   });
 });
 

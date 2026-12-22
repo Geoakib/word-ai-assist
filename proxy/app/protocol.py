@@ -134,7 +134,8 @@ def finalize_envelope(
                 continue
             seen_targets.add(key)
         else:
-            if excerpt_key == proposed_key:
+            # A formatting-only suggestion keeps proposed_text equal to original_excerpt.
+            if excerpt_key == proposed_key and proposal.formatting is None:
                 dropped += 1
                 continue
             key = f"{proposal.target_scope}:{excerpt_key}"
@@ -150,6 +151,7 @@ def finalize_envelope(
                 proposed_text=proposal.proposed_text,
                 rationale=proposal.rationale,
                 mode_hint=proposal.mode_hint,
+                formatting=proposal.formatting,
             )
         )
     return records, dropped

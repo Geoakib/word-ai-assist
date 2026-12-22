@@ -76,6 +76,62 @@ describe("session persistence", () => {
     expect(parsed?.messages[1]?.snapshot?.selectionText).toBe("The old sentence.");
   });
 
+  it("preserves valid formatting specs across reloads", () => {
+    const messages = baseMessages();
+    const first = messages[1]?.proposals?.[0];
+    if (first) {
+      first.formatting = {
+        bold: true,
+        italic: false,
+        style: "Heading2",
+        alignment: "center",
+        font_name: "Calibri",
+        font_size: 11.5,
+        font_color: "#FF0000",
+      };
+    }
+    const raw = serializeSession({
+      sessionId: "session-formatting",
+      scope: "selection",
+      applyMode: "diff_preview",
+      messages,
+    });
+    const parsed = parseSession(raw);
+    expect(parsed?.messages[1]?.proposals?.[0]?.formatting).toEqual({
+      bold: true,
+      italic: false,
+      style: "Heading2",
+      alignment: "center",
+      font_name: "Calibri",
+      font_size: 11.5,
+      font_color: "#FF0000",
+    });
+  });
+
+  it("strips invalid formatting properties from persisted proposals", () => {
+    const messages = baseMessages();
+    const first = messages[1]?.proposals?.[0];
+    if (first) {
+      (first as unknown as { formatting: unknown }).formatting = {
+        bold: true,
+        style: "NotAWordStyle",
+        alignment: "justify",
+        font_name: "   ",
+        font_size: 999,
+        font_color: "red",
+        unexpected: true,
+      };
+    }
+    const raw = serializeSession({
+      sessionId: "session-formatting-invalid",
+      scope: "selection",
+      applyMode: "diff_preview",
+      messages,
+    });
+    const parsed = parseSession(raw);
+    expect(parsed?.messages[1]?.proposals?.[0]?.formatting).toEqual({ bold: true });
+  });
+
   it("preserves proposal errorCode for permanent errors across reloads", () => {
     const messages = baseMessages();
     if (messages[1]?.proposals?.[0]) {
