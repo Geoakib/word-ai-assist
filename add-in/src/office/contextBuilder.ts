@@ -347,19 +347,27 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
     }
 
     await context.sync();
+    const warnings: string[] = [];
 
-    const loadDocumentTables = async (): Promise<DocumentTable[]> => {
+    const loadDocumentTables = async (): Promise<{ tables: DocumentTable[]; total: number }> => {
       if (!canUseParagraphApi) {
-        return [];
+        warnings.push("Table context requires WordApi 1.3; table content was omitted.");
+        return { tables: [], total: 0 };
       }
       try {
         const tableCollection = document.body.tables;
         tableCollection.load("items");
         await context.sync();
-        const tableItems = tableCollection.items.slice(0, MAX_CONTEXT_TABLES);
-        if (tableItems.length === 0) {
-          return [];
+        const totalTableCount = tableCollection.items.length;
+        if (totalTableCount === 0) {
+          return { tables: [], total: 0 };
         }
+        if (totalTableCount > MAX_CONTEXT_TABLES) {
+          warnings.push(
+            `Only the first ${MAX_CONTEXT_TABLES} of ${totalTableCount} tables were extracted; tables beyond that limit were omitted.`,
+          );
+        }
+        const tableItems = tableCollection.items.slice(0, MAX_CONTEXT_TABLES);
         for (const table of tableItems) {
           table.rows.load("items");
         }
@@ -385,11 +393,16 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
         }
 
         const tables: DocumentTable[] = [];
-        let hitTableCap = tableCollection.items.length > MAX_CONTEXT_TABLES;
+        let anyTableTruncated = false;
         tableItems.forEach((table, tableIndex) => {
-          let truncated = hitTableCap;
-          if (table.rows.items.length > MAX_TABLE_ROWS) {
+          let truncated = false;
+          const totalRows = table.rows.items.length;
+          if (totalRows > MAX_TABLE_ROWS) {
             truncated = true;
+          }
+          let totalColumns = 0;
+          for (const row of table.rows.items) {
+            totalColumns = Math.max(totalColumns, row.cells.items.length);
           }
           const rows: string[][] = [];
           const sourceRows = limitedRows[tableIndex] ?? [];
@@ -409,23 +422,28 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
               }),
             );
           });
+          if (truncated) {
+            anyTableTruncated = true;
+          }
           if (rows.some((row) => row.some((cell) => cell.length > 0))) {
             tables.push({
               id: `table-${tableIndex + 1}`,
               rows,
               truncated,
+              total_rows: totalRows,
+              total_columns: totalColumns,
             });
           }
         });
-        if (tables.length > 0 && hitTableCap) {
-          const last = tables[tables.length - 1];
-          if (last) {
-            last.truncated = true;
-          }
+        if (anyTableTruncated) {
+          warnings.push(
+            "Some large tables were truncated for context (row, column, or cell length limits).",
+          );
         }
-        return tables;
+        return { tables, total: totalTableCount };
       } catch {
-        return [];
+        warnings.push("Table content could not be read from Word; table-aware suggestions may be unavailable.");
+        return { tables: [], total: 0 };
       }
     };
 
@@ -434,12 +452,14 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
         return [];
       }
       const blocks: AuxiliaryBlock[] = [];
+      let droppedAuxiliary = false;
       const pushBlock = (kind: AuxiliaryBlock["kind"], label: string, raw: string): void => {
-        if (blocks.length >= MAX_AUXILIARY_BLOCKS) {
-          return;
-        }
         const text = normalizeAuxiliaryBlockText(raw);
         if (!text) {
+          return;
+        }
+        if (blocks.length >= MAX_AUXILIARY_BLOCKS) {
+          droppedAuxiliary = true;
           return;
         }
         const truncated = text.length > MAX_AUXILIARY_BLOCK_CHARS;
@@ -455,6 +475,11 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
         const sectionsCollection = document.sections;
         sectionsCollection.load("items");
         await context.sync();
+        if (sectionsCollection.items.length > MAX_SECTIONS_FOR_AUXILIARY) {
+          warnings.push(
+            `Header and footer context was limited to the first ${MAX_SECTIONS_FOR_AUXILIARY} sections.`,
+          );
+        }
         const sectionItems = sectionsCollection.items.slice(0, MAX_SECTIONS_FOR_AUXILIARY);
         const headerFooterBodies: Array<{ body: Word.Body; kind: "header" | "footer"; label: string }> = [];
         sectionItems.forEach((section, sectionIndex) => {
@@ -480,14 +505,21 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
           item.body.load("text");
         }
         await context.sync();
+        let headerFooterLimited = false;
         for (const item of headerFooterBodies) {
           if (blocks.length >= MAX_HEADER_FOOTER_BLOCKS) {
+            headerFooterLimited = true;
             break;
           }
           pushBlock(item.kind, item.label, item.body.text ?? "");
         }
+        if (headerFooterLimited) {
+          warnings.push(
+            `Only the first ${MAX_HEADER_FOOTER_BLOCKS} non-empty header/footer blocks were included.`,
+          );
+        }
       } catch {
-        // Header/footer traversal is best-effort; older hosts or unusual documents may reject it.
+        warnings.push("Header and footer reference text could not be read; it was omitted from context.");
       }
 
       if (isWordApiSupported("1.5")) {
@@ -495,6 +527,9 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
           const footnotes = document.body.footnotes;
           footnotes.load("items");
           await context.sync();
+          if (footnotes.items.length > MAX_NOTES_FOR_AUXILIARY) {
+            warnings.push(`Footnotes were limited to the first ${MAX_NOTES_FOR_AUXILIARY} entries.`);
+          }
           const noteItems = footnotes.items.slice(0, MAX_NOTES_FOR_AUXILIARY);
           for (const note of noteItems) {
             note.body.load("text");
@@ -502,12 +537,15 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
           await context.sync();
           noteItems.forEach((note, index) => pushBlock("footnote", `Footnote ${index + 1}`, note.body.text ?? ""));
         } catch {
-          // Footnote support requires WordApi 1.5; skip if unavailable.
+          warnings.push("Footnote reference text could not be read; it was omitted from context.");
         }
         try {
           const endnotes = document.body.endnotes;
           endnotes.load("items");
           await context.sync();
+          if (endnotes.items.length > MAX_NOTES_FOR_AUXILIARY) {
+            warnings.push(`Endnotes were limited to the first ${MAX_NOTES_FOR_AUXILIARY} entries.`);
+          }
           const noteItems = endnotes.items.slice(0, MAX_NOTES_FOR_AUXILIARY);
           for (const note of noteItems) {
             note.body.load("text");
@@ -515,7 +553,7 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
           await context.sync();
           noteItems.forEach((note, index) => pushBlock("endnote", `Endnote ${index + 1}`, note.body.text ?? ""));
         } catch {
-          // Endnote support requires WordApi 1.5; skip if unavailable.
+          warnings.push("Endnote reference text could not be read; it was omitted from context.");
         }
       }
 
@@ -524,6 +562,9 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
           const comments = document.body.getComments();
           comments.load("items");
           await context.sync();
+          if (comments.items.length > MAX_COMMENTS_FOR_AUXILIARY) {
+            warnings.push(`Comments were limited to the first ${MAX_COMMENTS_FOR_AUXILIARY} entries.`);
+          }
           const commentItems = comments.items.slice(0, MAX_COMMENTS_FOR_AUXILIARY);
           for (const comment of commentItems) {
             comment.load("content,authorName,resolved");
@@ -535,8 +576,12 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
             pushBlock("comment", `Comment ${index + 1} by ${author}${status}`, comment.content ?? "");
           });
         } catch {
-          // Comments require WordApi 1.4; skip if unavailable.
+          warnings.push("Comment reference text could not be read; it was omitted from context.");
         }
+      }
+
+      if (droppedAuxiliary) {
+        warnings.push(`Reference context was limited to ${MAX_AUXILIARY_BLOCKS} blocks.`);
       }
 
       return blocks;
@@ -584,7 +629,6 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       }
     }
     const allTexts = rawTexts.map((text, index) => (tableParagraphFlags[index] ? "" : text));
-    const warnings: string[] = [];
 
     if (scope === "selection") {
       const effective = hasSelection ? actualSelection : cursorParagraph;
@@ -641,9 +685,16 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       }
 
       const documentTitle = deriveTitle(title, effective ? [effective] : [], []);
-      const relevantTables = canUseParagraphApi
-        ? selectRelevantTables(await loadDocumentTables(), effective, cursorParagraph, preceding, following)
-        : [];
+      const extractedTables = canUseParagraphApi
+        ? await loadDocumentTables()
+        : { tables: [], total: 0 };
+      const relevantTables = selectRelevantTables(
+        extractedTables.tables,
+        effective,
+        cursorParagraph,
+        preceding,
+        following,
+      );
       const auxiliaryBlocks = await loadAuxiliaryBlocks();
       const totalParagraphs = allTexts.length > 0 ? allTexts.length : effective ? preceding.length + 1 + following.length : 0;
       const totalChars =
@@ -661,6 +712,7 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
         total_paragraphs: totalParagraphs,
         total_chars: totalChars,
         tables: relevantTables,
+        total_tables_in_document: extractedTables.total,
         auxiliary_blocks: auxiliaryBlocks,
       };
       if (!hasSelection && effective) {
@@ -678,7 +730,8 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
     }
 
     // Full document
-    const tables = await loadDocumentTables();
+    const extractedTables = await loadDocumentTables();
+    const tables = extractedTables.tables;
     const auxiliaryBlocks = await loadAuxiliaryBlocks();
     const outline = buildOutline(allTexts, allStyles, allBuiltInStyles);
     const chunks = buildChunks(allTexts);
@@ -695,6 +748,7 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       outline,
       chunks,
       tables,
+      total_tables_in_document: extractedTables.total,
       auxiliary_blocks: auxiliaryBlocks,
     };
     if (chunks.length === 0 && !hasSelection && !cursorParagraph) {

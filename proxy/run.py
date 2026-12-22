@@ -13,7 +13,14 @@ from pathlib import Path
 import uvicorn
 
 from app.config import PROXY_ROOT, Settings
-from app.provider_config import normalize_api_key as _normalize_api_key, requires_api_key, save_api_key, save_api_key_with_storage
+from app.file_security import secure_directory, secure_file
+from app.provider_config import (
+    is_loopback_host,
+    normalize_api_key as _normalize_api_key,
+    requires_api_key,
+    save_api_key,
+    save_api_key_with_storage,
+)
 
 
 def normalize_api_key(raw: str) -> str:
@@ -54,7 +61,11 @@ def configure_trace_logging() -> Path:
     trace_logger = logging.getLogger("word_assist.trace")
     log_dir = PROXY_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    if not secure_directory(log_dir):
+        logging.getLogger("word_assist.run").warning("Could not restrict permissions on %s", log_dir)
     trace_path = log_dir / "requests.jsonl"
+    if trace_path.exists() and not secure_file(trace_path):
+        logging.getLogger("word_assist.run").warning("Could not restrict permissions on %s", trace_path)
     for handler in trace_logger.handlers:
         if isinstance(handler, RotatingFileHandler):
             return trace_path
@@ -159,12 +170,30 @@ def main() -> None:
         overrides["proxy_tls"] = args.tls
     if overrides:
         settings = replace(settings, **overrides)
+    if not is_loopback_host(settings.host) and not settings.allow_remote_bind:
+        raise SystemExit(
+            "The proxy host must be a loopback address (127.0.0.1, localhost, or ::1). "
+            "Set WORD_AI_ASSIST_ALLOW_REMOTE=on only if you intentionally want network exposure."
+        )
 
     logging.basicConfig(
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     log = logging.getLogger("word_assist.run")
+    if not is_loopback_host(settings.host):
+        log.warning(
+            "Proxy is bound to non-loopback host %s with WORD_AI_ASSIST_ALLOW_REMOTE enabled; "
+            "it has no user authentication beyond the local CORS/config header checks.",
+            settings.host,
+        )
+    if settings.proxy_tls == "off":
+        log.warning(
+            "PROXY_TLS=off: traffic is plaintext HTTP. Use this only on loopback or a trusted network."
+        )
+    env_path = PROXY_ROOT / ".env"
+    if env_path.exists() and not secure_file(env_path):
+        log.warning("Could not restrict permissions on %s", env_path)
     trace_path = configure_trace_logging()
     log.info("Request trace log: %s (metadata only; keys and document text are not logged)", trace_path)
 

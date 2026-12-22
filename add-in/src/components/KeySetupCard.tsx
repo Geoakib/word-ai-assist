@@ -245,9 +245,9 @@ export function KeySetupCard({
       <h2 id={`${fieldId}-title`}>{isSettings ? "AI provider settings" : "Connect API"}</h2>
       <p className="key-setup-copy">
         {isSettings
-          ? "Update your AI provider, model, or endpoint. Leave the API key blank to keep the saved key when the base URL and protocol are unchanged. Settings stay in the local proxy's "
-          : "Choose your AI provider, model, and endpoint, then paste its API key. Settings are saved only to the local proxy's "}
-        <code>proxy/.env</code> and are never bundled into this add-in.
+          ? "Update your AI provider, model, or endpoint. Leave the API key blank to keep the saved key when the base URL and protocol are unchanged. Non-secret settings stay in the local proxy's "
+          : "Choose your AI provider, model, and endpoint, then paste its API key. Non-secret settings are saved only to the local proxy's "}
+        <code>proxy/.env</code>; the API key uses Windows Credential Manager when available. Nothing is bundled into this add-in.
       </p>
 
       <form className="key-form" onSubmit={handleSubmit} noValidate>

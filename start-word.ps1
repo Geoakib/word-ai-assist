@@ -187,6 +187,12 @@ function Get-ProxyConfig {
     throw "PROXY_TLS must be auto, on, or off (found '$tlsMode')."
   }
   $hostValue = Get-ConfigValue 'PROXY_HOST' '127.0.0.1'
+  $allowRemoteRaw = (Get-ConfigValue 'WORD_AI_ASSIST_ALLOW_REMOTE' 'off').ToLowerInvariant()
+  $isLoopbackHost = $hostValue -in @('127.0.0.1', '::1', '[::1]', 'localhost') -or
+    $hostValue -match '^127(?:\.\d{1,3}){3}$' -or $hostValue.ToLowerInvariant().EndsWith('.localhost')
+  if (-not $isLoopbackHost -and $allowRemoteRaw -notin @('1', 'true', 'yes', 'on')) {
+    throw "PROXY_HOST must be a loopback address (127.0.0.1, localhost, or ::1). Set WORD_AI_ASSIST_ALLOW_REMOTE=on only if you intentionally want network exposure (found '$hostValue')."
+  }
   $healthHost = if ($hostValue -in @('127.0.0.1', '0.0.0.0', '::1', '[::1]', 'localhost')) { 'localhost' } else { $hostValue }
   $scheme = if ($tlsMode -eq 'off') { 'http' } else { 'https' }
 

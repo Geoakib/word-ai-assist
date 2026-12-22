@@ -687,7 +687,15 @@ export default function App() {
 
   async function handleSaveProvider(config: ProviderConfigInput) {
     const result = await saveProviderConfig(config);
-    setSetupNotice(result.warning ?? null);
+    const notices: string[] = [];
+    if (result.warning) {
+      notices.push(result.warning);
+    } else if (result.keyStorage === "env") {
+      notices.push(
+        "The API key was stored in plaintext proxy/.env because secure storage was unavailable. Keep that file private or re-enable Windows Credential Manager.",
+      );
+    }
+    setSetupNotice(notices.length > 0 ? notices.join(" ") : null);
     let freshHealth: HealthResponse | null = null;
     try {
       const fresh = await getHealth();

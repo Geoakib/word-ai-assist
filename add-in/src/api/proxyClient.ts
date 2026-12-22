@@ -157,6 +157,7 @@ export async function getHealth(timeoutMs = 5_000): Promise<HealthResponse> {
 
 export interface SaveProviderResult {
   warning: string | null;
+  keyStorage?: "keyring" | "env" | "none";
 }
 
 export async function saveProviderConfig(
@@ -202,13 +203,20 @@ export async function saveProviderConfig(
         code: "invalid_provider_response",
       });
     }
-    const record = data as { provider_configured?: unknown; warning?: unknown } | null;
+    const record = data as { provider_configured?: unknown; warning?: unknown; key_storage?: unknown } | null;
     if (!record || record.provider_configured !== true) {
       throw new ProxyRequestError("The local proxy did not confirm that the API provider was saved.", {
         code: "invalid_provider_response",
       });
     }
-    return { warning: typeof record.warning === "string" && record.warning.trim() ? record.warning.trim() : null };
+    const keyStorage =
+      record.key_storage === "keyring" || record.key_storage === "env" || record.key_storage === "none"
+        ? record.key_storage
+        : undefined;
+    return {
+      warning: typeof record.warning === "string" && record.warning.trim() ? record.warning.trim() : null,
+      keyStorage,
+    };
   } finally {
     globalThis.clearTimeout(timer);
   }

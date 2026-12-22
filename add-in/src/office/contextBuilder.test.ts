@@ -1,15 +1,98 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DocumentTable } from "../types";
 import {
   batchItems,
   collectNeighbors,
+  extractContext,
   locateCursorAnchor,
   locateParagraphRun,
   normalizeAuxiliaryBlockText,
   normalizeTableCellText,
   selectRelevantTables,
 } from "./contextBuilder";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+interface FakeWordOptions {
+  selectionText?: string;
+  bodyTexts?: string[];
+  tables?: string[][][];
+  tablesError?: boolean;
+  auxiliaryError?: boolean;
+}
+
+function installFakeWord(options: FakeWordOptions = {}): void {
+  const paragraphs = (options.bodyTexts ?? ["Body paragraph."]).map((text) => ({
+    text,
+    style: "Normal",
+    styleBuiltIn: "Normal",
+    tableNestingLevel: 0,
+    load: vi.fn(),
+  }));
+  const tableItems = (options.tables ?? []).map((rows) => ({
+    rows: {
+      load: vi.fn(),
+      items: rows.map((row) => ({
+        cells: {
+          load: vi.fn(),
+          items: row.map((value) => ({ value, load: vi.fn() })),
+        },
+      })),
+    },
+  }));
+  const selection = {
+    text: options.selectionText ?? "",
+    load: vi.fn(),
+    paragraphs: {
+      load: vi.fn(),
+      items: [] as unknown[],
+    },
+  };
+  const body = {
+    paragraphs: {
+      load: vi.fn(),
+      items: paragraphs,
+    },
+    get tables() {
+      if (options.tablesError) {
+        throw new Error("tables unavailable");
+      }
+      return { load: vi.fn(), items: tableItems };
+    },
+    ...(options.auxiliaryError
+      ? {
+          footnotes: { load: () => { throw new Error("footnotes unavailable"); } },
+          endnotes: { load: () => { throw new Error("endnotes unavailable"); } },
+          getComments: () => {
+            throw new Error("comments unavailable");
+          },
+        }
+      : {}),
+  };
+  const document = {
+    getSelection: () => selection,
+    properties: { title: "", load: vi.fn() },
+    body,
+    sections: options.auxiliaryError
+      ? { load: () => { throw new Error("sections unavailable"); }, items: [] as unknown[] }
+      : { load: vi.fn(), items: [] as unknown[] },
+  };
+  const context = { document, sync: vi.fn(async () => undefined) };
+  vi.stubGlobal("Word", {
+    run: async (callback: (requestContext: typeof context) => Promise<unknown>) => callback(context),
+  });
+  vi.stubGlobal("Office", {
+    context: {
+      requirements: {
+        isSetSupported: (api: string, version: string) =>
+          api === "WordApi" && (version === "1.3" || (options.auxiliaryError && (version === "1.4" || version === "1.5"))),
+      },
+    },
+  });
+}
 
 describe("paragraph anchor matching", () => {
   const body = ["Intro", "The quick brown fox jumps over the lazy dog.", "Methods", "Dup", "Results", "Dup"];
@@ -115,5 +198,70 @@ describe("table context helpers", () => {
     expect(batchItems([], 2)).toEqual([]);
     expect(batchItems([1, 2], 0)).toEqual([]);
     expect(batchItems(["a"], 10)).toEqual([["a"]]);
+  });
+});
+
+describe("Word table and auxiliary extraction", () => {
+  it("caps extracted tables but preserves the real document total and warns", async () => {
+    const tables = Array.from({ length: 45 }, (_, index) => [
+      [`Header ${index}`, "Value"],
+      [`Row ${index}`, "1"],
+    ]);
+    installFakeWord({ tables });
+
+    const built = await extractContext("full_document");
+
+    expect(built.payload.tables).toHaveLength(40);
+    expect(built.payload.total_tables_in_document).toBe(45);
+    expect(built.payload.tables[0]).toMatchObject({
+      id: "table-1",
+      total_rows: 2,
+      total_columns: 2,
+      truncated: false,
+    });
+    expect(built.warnings.some((warning) => warning.includes("first 40 of 45 tables"))).toBe(true);
+  });
+
+  it("reports a warning instead of silently returning no tables when extraction fails", async () => {
+    installFakeWord({ tablesError: true });
+
+    const built = await extractContext("full_document");
+
+    expect(built.payload.tables).toEqual([]);
+    expect(built.payload.total_tables_in_document).toBe(0);
+    expect(built.warnings.some((warning) => warning.includes("Table content could not be read"))).toBe(true);
+  });
+
+  it("marks oversized tables, keeps their real row/column totals, and warns", async () => {
+    const rows = Array.from({ length: 130 }, (_, rowIndex) =>
+      Array.from({ length: 32 }, (_, columnIndex) => `r${rowIndex}c${columnIndex}`),
+    );
+    installFakeWord({ tables: [rows] });
+
+    const built = await extractContext("full_document");
+
+    expect(built.payload.tables).toHaveLength(1);
+    const table = built.payload.tables[0]!;
+    expect(table.rows).toHaveLength(120);
+    expect(table.rows[0]).toHaveLength(30);
+    expect(table.total_rows).toBe(130);
+    expect(table.total_columns).toBe(32);
+    expect(table.truncated).toBe(true);
+    expect(built.warnings.some((warning) => warning.includes("Some large tables were truncated"))).toBe(true);
+  });
+
+  it("warns when auxiliary reference blocks cannot be read", async () => {
+    installFakeWord({ auxiliaryError: true });
+
+    const built = await extractContext("full_document");
+
+    expect(built.warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("Header and footer reference text could not be read"),
+        expect.stringContaining("Footnote reference text could not be read"),
+        expect.stringContaining("Endnote reference text could not be read"),
+        expect.stringContaining("Comment reference text could not be read"),
+      ]),
+    );
   });
 });

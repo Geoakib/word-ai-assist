@@ -18,6 +18,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
+from .http_security import BodySizeLimitMiddleware, HostHeaderMiddleware, SecurityHeadersMiddleware
 from .models import AssistantRequest, ProviderConfigRequest, ProviderModelsRequest
 from .pipeline import GenerationKind, run_assistant_stream
 from .provider import ProviderClient, ProviderError
@@ -79,6 +80,14 @@ def create_app(
         lifespan=lifespan,
     )
 
+    allowed_hosts = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
+    if resolved_settings.host:
+        allowed_hosts.add(resolved_settings.host.strip().lower())
+
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        max_bytes=resolved_settings.max_request_body_bytes,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(resolved_settings.allowed_origins),
@@ -88,6 +97,12 @@ def create_app(
         expose_headers=["X-Request-Id"],
         max_age=600,
     )
+    app.add_middleware(
+        HostHeaderMiddleware,
+        allowed_hosts=allowed_hosts,
+        allow_any=resolved_settings.allow_remote_bind,
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
@@ -111,6 +126,7 @@ def create_app(
             "context_window_tokens": current.context_window_tokens,
             "tokenizer_encoding": current.tokenizer_encoding,
             "max_history_chars": current.max_history_chars,
+            "max_request_body_bytes": current.max_request_body_bytes,
         }
 
     def build_streaming_response(request: Request, body: AssistantRequest, kind: GenerationKind) -> StreamingResponse:
@@ -193,11 +209,19 @@ def create_app(
             _, key_storage = save_provider_config_with_storage(config, env_path=request.app.state.env_path)
         except OSError as exc:
             logger.error("Could not persist provider config: %s", type(exc).__name__)
+            error_text = str(exc)
+            safe_specific = (
+                "WORD_AI_ASSIST_ALLOW_ENV_KEY" in error_text
+                or "Could not restrict permissions" in error_text
+            )
             raise HTTPException(
                 status_code=500,
                 detail={
                     "code": "provider_save_failed",
-                    "message": "The provider settings could not be saved to proxy/.env. Check file permissions and try again.",
+                    "message": error_text if safe_specific else (
+                        "The provider settings could not be saved to proxy/.env. "
+                        "Check file permissions and try again."
+                    ),
                 },
             ) from exc
         logger.info("Provider API key stored via %s (value not logged)", key_storage)
@@ -209,15 +233,22 @@ def create_app(
             protocol=config["protocol"],
             api_key=config["api_key"],
         )
-        warning: str | None = None
+        warning_parts: list[str] = []
+        if config["api_key"] and key_storage == "env":
+            warning_parts.append(
+                "The API key was written to plaintext proxy/.env because Windows Credential Manager "
+                "was unavailable or disabled (WORD_AI_ASSIST_ALLOW_ENV_KEY=on). The proxy restricts "
+                "that file to your Windows user account; keep it private or re-enable Credential Manager."
+            )
         if any(
             os.environ.get(name, "").strip()
             for name in ("API_PROVIDER", "API_BASE_URL", "API_MODEL", "API_PROTOCOL", "API_KEY")
         ):
-            warning = (
+            warning_parts.append(
                 "OS environment variables for the AI provider are set and take precedence after restart. "
                 "Unset or update them so the saved provider settings survive restarts."
             )
+        warning: str | None = " ".join(warning_parts) if warning_parts else None
         logger.info(
             "Provider configured via local endpoint: provider=%s protocol=%s model=%s base_url=%s key_present=%s (value not logged)",
             client.provider,
@@ -235,6 +266,7 @@ def create_app(
             "protocol": config["protocol"],
             "model": config["model"],
             "base_url": config["base_url"],
+            "key_storage": key_storage,
             "warning": warning,
         }
 

@@ -76,6 +76,8 @@ class DocumentTable(BaseModel):
     id: str = Field(min_length=1, max_length=80)
     rows: list[list[TableText]] = Field(default_factory=list, max_length=300)
     truncated: bool = False
+    total_rows: int | None = Field(default=None, ge=0)
+    total_columns: int | None = Field(default=None, ge=0)
 
 
 class AuxiliaryBlock(BaseModel):
@@ -103,6 +105,7 @@ class ContextPayload(BaseModel):
     outline: list[OutlineEntry] = Field(default_factory=list, max_length=500)
     chunks: list[DocumentChunk] = Field(default_factory=list, max_length=4000)
     tables: list[DocumentTable] = Field(default_factory=list, max_length=100)
+    total_tables_in_document: int | None = Field(default=None, ge=0)
     auxiliary_blocks: list[AuxiliaryBlock] = Field(default_factory=list, max_length=80)
     truncated: bool = False
 

@@ -51,7 +51,7 @@ describe("saveProviderConfig client", () => {
 
     const result = await saveProviderConfig(SAMPLE_CONFIG);
 
-    expect(result).toEqual({ warning: null });
+    expect(result).toEqual({ warning: null, keyStorage: undefined });
     expect(captured.url).toBe(`${PROXY_URL}/v1/config/provider`);
     expect(captured.method).toBe("POST");
     expect(captured.headers["Content-Type"]).toBe("application/json");
@@ -71,7 +71,7 @@ describe("saveProviderConfig client", () => {
       api_key: "",
     };
 
-    await expect(saveProviderConfig(localConfig)).resolves.toEqual({ warning: null });
+    await expect(saveProviderConfig(localConfig)).resolves.toEqual({ warning: null, keyStorage: undefined });
     expect(JSON.parse(captured.body)).toEqual(localConfig);
   });
 
@@ -80,6 +80,22 @@ describe("saveProviderConfig client", () => {
 
     await expect(saveProviderConfig(SAMPLE_CONFIG)).resolves.toEqual({
       warning: "Settings take precedence after restart.",
+      keyStorage: undefined,
+    });
+  });
+
+  it("surfaces the key storage mode returned by the proxy", async () => {
+    stubFetch(
+      jsonResponse({
+        provider_configured: true,
+        key_storage: "env",
+        warning: "The API key was written to plaintext proxy/.env.",
+      }),
+    );
+
+    await expect(saveProviderConfig(SAMPLE_CONFIG)).resolves.toEqual({
+      warning: "The API key was written to plaintext proxy/.env.",
+      keyStorage: "env",
     });
   });
 

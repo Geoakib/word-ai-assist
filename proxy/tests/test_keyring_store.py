@@ -114,8 +114,9 @@ def test_process_environment_key_still_wins_over_keyring(monkeypatch, fake_keyri
     assert settings.api_key == "process-secret-12345"
 
 
-def test_keyring_failure_falls_back_to_env_file(tmp_path, monkeypatch) -> None:
+def test_keyring_failure_falls_back_to_env_file_when_explicitly_allowed(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("WORD_AI_ASSIST_KEYRING", "on")
+    monkeypatch.setenv("WORD_AI_ASSIST_ALLOW_ENV_KEY", "on")
     monkeypatch.setattr(keyring_store, "_keyring_module", lambda: None)
     target = tmp_path / ".env"
     target.write_text("API_KEY=old\n", encoding="utf-8")
@@ -134,3 +135,37 @@ def test_keyring_failure_falls_back_to_env_file(tmp_path, monkeypatch) -> None:
     content = target.read_text(encoding="utf-8")
     assert "API_KEY=fallback-key-123456" in content
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_keyring_failure_refuses_plaintext_fallback_without_explicit_opt_in(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("WORD_AI_ASSIST_KEYRING", "on")
+    monkeypatch.delenv("WORD_AI_ASSIST_ALLOW_ENV_KEY", raising=False)
+    monkeypatch.setattr(keyring_store, "_keyring_module", lambda: None)
+    target = tmp_path / ".env"
+    target.write_text("API_KEY=old-key-value\n", encoding="utf-8")
+    config = {
+        "provider": "Example AI",
+        "base_url": "https://api.example.test/v1",
+        "model": "example-model",
+        "protocol": "chat",
+        "api_key": "plaintext-must-not-be-written-123456",
+    }
+
+    with pytest.raises(OSError, match="WORD_AI_ASSIST_ALLOW_ENV_KEY"):
+        save_provider_config_with_storage(config, env_path=target, template_path=tmp_path / "missing")
+
+    assert target.read_text(encoding="utf-8") == "API_KEY=old-key-value\n"
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_save_api_key_refuses_plaintext_fallback_without_opt_in(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("WORD_AI_ASSIST_KEYRING", "on")
+    monkeypatch.delenv("WORD_AI_ASSIST_ALLOW_ENV_KEY", raising=False)
+    monkeypatch.setattr(keyring_store, "_keyring_module", lambda: None)
+    target = tmp_path / ".env"
+    target.write_text("API_BASE_URL=https://api.example.test/v1\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="WORD_AI_ASSIST_ALLOW_ENV_KEY"):
+        save_api_key_with_storage("cli-plaintext-key-123456", env_path=target, template_path=tmp_path / "missing")
+
+    assert "API_KEY=" not in target.read_text(encoding="utf-8")

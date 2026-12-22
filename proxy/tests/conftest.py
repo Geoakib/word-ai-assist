@@ -13,6 +13,9 @@ def isolate_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _PROVIDER_ENV_NAMES:
         os.environ.pop(name, None)
     monkeypatch.setenv("WORD_AI_ASSIST_KEYRING", "off")
+    # Tests explicitly opt into the plaintext fallback; dedicated tests clear this
+    # variable to verify the fail-closed default.
+    monkeypatch.setenv("WORD_AI_ASSIST_ALLOW_ENV_KEY", "on")
     yield
     for name in _PROVIDER_ENV_NAMES:
         os.environ.pop(name, None)

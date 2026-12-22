@@ -626,16 +626,16 @@ def test_provider_config_saves_hot_swaps_and_never_echoes_key(
             json=_provider_payload(base_url="https://api.example.test/v1/"),
         )
         assert saved.status_code == 200
-        assert saved.json() == {
-            "provider_configured": True,
-            "api_key_configured": True,
-            "requires_api_key": True,
-            "provider": "Example AI",
-            "protocol": "chat",
-            "model": "provider-model",
-            "base_url": "https://api.example.test/v1",
-            "warning": None,
-        }
+        saved_body = saved.json()
+        assert saved_body["provider_configured"] is True
+        assert saved_body["api_key_configured"] is True
+        assert saved_body["requires_api_key"] is True
+        assert saved_body["provider"] == "Example AI"
+        assert saved_body["protocol"] == "chat"
+        assert saved_body["model"] == "provider-model"
+        assert saved_body["base_url"] == "https://api.example.test/v1"
+        assert saved_body["key_storage"] == "env"
+        assert "plaintext proxy/.env" in saved_body["warning"]
         assert secret not in saved.text
 
         env_content = env_file.read_text(encoding="utf-8")
@@ -1169,6 +1169,38 @@ def test_provider_config_save_failure_keeps_provider_unconfigured(
     assert health["api_key_configured"] is False
 
 
+def test_provider_config_fails_closed_without_keyring_or_explicit_env_opt_in(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_env(monkeypatch)
+    monkeypatch.delenv("WORD_AI_ASSIST_ALLOW_ENV_KEY", raising=False)
+    secret = "provider-fail-closed-key-123456"
+    env_file = tmp_path / ".env"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    app = create_app(
+        make_settings(API_BASE_URL="", API_MODEL="", API_KEY=""),
+        transport=httpx.MockTransport(handler),
+        env_path=env_file,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/config/provider",
+            headers={"X-Word-AI-Assist": "1"},
+            json=_provider_payload(api_key=secret),
+        )
+        health = client.get("/health").json()
+
+    assert response.status_code == 500
+    assert response.json()["detail"]["code"] == "provider_save_failed"
+    assert "WORD_AI_ASSIST_ALLOW_ENV_KEY" in response.json()["detail"]["message"]
+    assert secret not in response.text
+    assert not env_file.exists() or "API_KEY=" not in env_file.read_text(encoding="utf-8")
+    assert health["provider_configured"] is False
+
+
 def test_freeform_edit_command_forces_proposal_through_repair() -> None:
     calls: list[dict[str, Any]] = []
 
@@ -1530,3 +1562,135 @@ def test_repair_receives_original_json_payload_including_valid_proposed_text() -
     assert "UNIQUE_WRONG_ANCHOR_TEXT" in repair_body
     assert "UNIQUE_PROPOSED_SENTENCE" in repair_body
     assert "proposals[0].original_excerpt" in repair_body
+
+
+@pytest.mark.parametrize(
+    ("protocol", "response_body", "expected_finish"),
+    [
+        (
+            "chat",
+            {"choices": [{"message": {"role": "assistant", "content": "Partial answer."}, "finish_reason": "length"}]},
+            "length",
+        ),
+        (
+            "messages",
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Partial answer."}],
+                "stop_reason": "max_tokens",
+            },
+            "max_tokens",
+        ),
+    ],
+)
+def test_non_sse_json_finish_reasons_are_propagated_and_warn(
+    protocol: str, response_body: dict[str, Any], expected_finish: str
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"}, json=response_body)
+
+    payload = make_payload(messages=[{"role": "user", "content": "Summarize this."}], quick_action=None)
+    with run_app(make_settings(API_PROTOCOL=protocol), handler) as client:
+        response = client.post("/v1/chat", json=payload)
+
+    events = parse_sse(response.text)
+    done = next(data for name, data in events if name == "done")
+    assert done["finish_reason"] == expected_finish
+    assert any(
+        name == "warning" and data["code"] == "output_truncated"
+        for name, data in events
+    )
+
+
+def test_incomplete_sse_stream_returns_error_instead_of_done() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response(
+            [
+                'data: {"choices":[{"index":0,"delta":{"content":"Partial answer."}}]}\n\n',
+            ]
+        )
+
+    payload = make_payload(messages=[{"role": "user", "content": "Summarize this."}], quick_action=None)
+    with run_app(make_settings(), handler) as client:
+        response = client.post("/v1/chat", json=payload)
+
+    events = parse_sse(response.text)
+    names = event_names(events)
+    assert names[-1] == "error"
+    assert "done" not in names
+    error = events[-1][1]
+    assert error["code"] == "incomplete_upstream_stream"
+    assert "incomplete" in error["message"].lower()
+
+
+def test_buffered_sse_without_terminal_marker_returns_error() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            content=b'data: {"choices":[{"index":0,"delta":{"content":"Partial answer."}}]}\n\n',
+        )
+
+    payload = make_payload(messages=[{"role": "user", "content": "Summarize this."}], quick_action=None)
+    with run_app(make_settings(), handler) as client:
+        response = client.post("/v1/chat", json=payload)
+
+    events = parse_sse(response.text)
+    assert event_names(events)[-1] == "error"
+    assert events[-1][1]["code"] == "incomplete_upstream_stream"
+    assert "done" not in event_names(events)
+
+
+def test_anthropic_sse_max_tokens_truncation_emits_warning_and_done_reason() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response(
+            [
+                'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":2048}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]
+        )
+
+    payload = make_payload(messages=[{"role": "user", "content": "Summarize this."}], quick_action=None)
+    with run_app(make_settings(API_PROTOCOL="messages"), handler) as client:
+        response = client.post("/v1/chat", json=payload)
+
+    events = parse_sse(response.text)
+    done = next(data for name, data in events if name == "done")
+    assert done["finish_reason"] == "max_tokens"
+    assert any(
+        name == "warning" and data["code"] == "output_truncated"
+        for name, data in events
+    )
+
+
+def test_repair_call_retries_with_larger_budget_when_it_hits_output_limit() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads((await request.aread()).decode("utf-8"))
+        bodies.append(body)
+        if body.get("stream") is True:
+            return sse_response(openai_sse_chunks(["I will fix it."]))
+        if body.get("max_tokens") != 16384:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}
+                    ]
+                },
+            )
+        return httpx.Response(200, json=completion_response(json.dumps(sample_envelope())))
+
+    with run_app(make_settings(API_MAX_TOKENS="2048"), handler) as client:
+        response = client.post("/v1/edit", json=make_payload())
+
+    events = parse_sse(response.text)
+    names = event_names(events)
+    assert names[-1] == "done"
+    assert names.count("proposal") == 1
+    assert events[-1][1]["repaired"] is True
+    assert [body.get("stream") for body in bodies] == [True, False, False]
+    assert [body["max_tokens"] for body in bodies] == [2048, 2048, 16384]
+    assert "warning" not in names

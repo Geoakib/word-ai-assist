@@ -404,6 +404,21 @@ class ProviderClient:
             return "".join(parts)
         return ""
 
+    @staticmethod
+    def _is_done_data(data: str) -> bool:
+        return data.strip() == "[DONE]"
+
+    @staticmethod
+    def _completion_finish_reason(protocol: str, obj: Any) -> str:
+        if not isinstance(obj, dict):
+            return "stop"
+        if protocol == "messages":
+            reason = obj.get("stop_reason")
+        else:
+            choices = obj.get("choices")
+            reason = choices[0].get("finish_reason") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        return reason.strip() if isinstance(reason, str) and reason.strip() else "stop"
+
     def _parse_stream_data(self, protocol: str, data: str) -> list[UpstreamEvent]:
         stripped = data.strip()
         if not stripped or stripped == "[DONE]":
@@ -532,12 +547,22 @@ class ProviderClient:
                         buffered_sse = self._parse_buffered_sse_data(body_text)
                         if buffered_sse:
                             for data in buffered_sse:
+                                if self._is_done_data(data):
+                                    emitted_terminal = True
+                                    continue
                                 for event in self._parse_stream_data(protocol, data):
                                     if isinstance(event, TextDelta) and event.text:
                                         emitted_text = True
                                     elif isinstance(event, FinishUpdate):
                                         emitted_terminal = True
                                     yield event
+                            if not emitted_terminal:
+                                raise ProviderError(
+                                    "The AI provider ended the response before sending a completion marker. "
+                                    "The reply may be incomplete; nothing was changed.",
+                                    code="incomplete_upstream_stream",
+                                    retryable=not emitted_text,
+                                )
                             return
 
                         if "application/json" in content_type or body_text.lstrip().startswith("{"):
@@ -564,11 +589,12 @@ class ProviderClient:
                                         output_tokens=_as_int(usage.get("completion_tokens") or usage.get("output_tokens")),
                                     )
                             text = self._extract_completion_text(protocol, obj)
+                            finish = self._completion_finish_reason(protocol, obj)
                             if text:
                                 emitted_text = True
                                 yield TextDelta(text)
                             emitted_terminal = True
-                            yield FinishUpdate("stop")
+                            yield FinishUpdate(finish)
                             return
 
                         label = content_type or "an unknown content type"
@@ -581,12 +607,22 @@ class ProviderClient:
                         )
 
                     async for data in self._iter_sse_data(response):
+                        if self._is_done_data(data):
+                            emitted_terminal = True
+                            continue
                         for event in self._parse_stream_data(protocol, data):
                             if isinstance(event, TextDelta) and event.text:
                                 emitted_text = True
                             elif isinstance(event, FinishUpdate):
                                 emitted_terminal = True
                             yield event
+                    if not emitted_terminal:
+                        raise ProviderError(
+                            "The AI provider closed the stream before sending a completion marker. "
+                            "The reply may be incomplete; nothing was changed.",
+                            code="incomplete_upstream_stream",
+                            retryable=not emitted_text,
+                        )
                     return
             except ProviderError as exc:
                 if exc.retryable and not emitted_text and not emitted_terminal and attempt < attempts - 1:
@@ -709,6 +745,17 @@ class ProviderClient:
         *,
         max_tokens: int | None = None,
     ) -> str:
+        text, _ = await self.complete_with_finish(system, messages, session_id, max_tokens=max_tokens)
+        return text
+
+    async def complete_with_finish(
+        self,
+        system: str,
+        messages: list[dict[str, str]],
+        session_id: str,
+        *,
+        max_tokens: int | None = None,
+    ) -> tuple[str, str]:
         protocol = self.protocol
         url = self._endpoint(protocol)
         payload = self._payload(protocol, system, messages, stream=False, max_tokens_override=max_tokens)
@@ -752,7 +799,8 @@ class ProviderClient:
                     status=response.status_code,
                     retryable=False,
                 ) from exc
-            return self._extract_completion_text(protocol, obj)
+            text = self._extract_completion_text(protocol, obj)
+            return text, self._completion_finish_reason(protocol, obj)
 
         raise ProviderError("AI provider request failed after retries.", code="upstream_error", retryable=True)
 

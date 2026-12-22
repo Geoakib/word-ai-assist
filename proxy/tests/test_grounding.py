@@ -75,6 +75,82 @@ def test_auxiliary_header_footnote_comment_excerpts_are_not_editable() -> None:
     assert any("verbatim full paragraph" in error for error in errors)
 
 
+def test_flattened_cross_paragraph_and_cross_cell_excerpts_are_rejected() -> None:
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[
+            make_chunk(
+                0,
+                "First paragraph ends here.\n\nSecond paragraph starts here.",
+            )
+        ],
+        tables=[
+            {
+                "id": "table-1",
+                "rows": [["Alpha", "Beta"], ["Gamma", "Delta"]],
+                "truncated": False,
+            }
+        ],
+    )
+
+    valid = ProposalEnvelope.model_validate(
+        {
+            "summary": "Valid targets.",
+            "proposals": [
+                {
+                    "target_scope": "paragraph",
+                    "original_excerpt": "First paragraph ends here.",
+                    "proposed_text": "First paragraph ends here, tightened.",
+                    "rationale": "Tighten one full paragraph.",
+                    "mode_hint": "diff_preview",
+                },
+                {
+                    "target_scope": "paragraph",
+                    "original_excerpt": "Alpha",
+                    "proposed_text": "Alpha revised",
+                    "rationale": "Edit one exact table cell.",
+                    "mode_hint": "diff_preview",
+                },
+            ],
+        }
+    )
+    assert validate_grounding(valid, context) == []
+
+    invalid = _envelope(
+        proposals=[
+            {
+                "target_scope": "paragraph",
+                "original_excerpt": "ends here. Second paragraph",
+                "proposed_text": "Changed across paragraphs.",
+                "rationale": "Invalid joined paragraph target.",
+                "mode_hint": "diff_preview",
+            },
+            {
+                "target_scope": "paragraph",
+                "original_excerpt": "Alpha Beta Gamma",
+                "proposed_text": "Changed across cells.",
+                "rationale": "Invalid joined table-cell target.",
+                "mode_hint": "diff_preview",
+            },
+            {
+                "target_scope": "insert_after",
+                "original_excerpt": "Alpha",
+                "proposed_text": " Inserted text.",
+                "rationale": "Invalid table-cell anchor for insertion.",
+                "mode_hint": "diff_preview",
+            },
+        ]
+    )
+    errors = validate_grounding(invalid, context)
+    assert len(errors) == 3
+    assert all("verbatim full paragraph or one exact table cell" in error for error in errors[:2])
+    assert "verbatim full paragraph" in errors[2]
+
+
 def test_selection_scope_accepts_exact_excerpt_with_whitespace_normalization() -> None:
     context = make_context(scope="selection", selection=SELECTION, context_fallback="none")
     envelope = _envelope(

@@ -8,10 +8,11 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .keyring_store import get_api_key as get_keyring_api_key
-from .provider_config import normalize_base_url_optional
+from .provider_config import is_loopback_host, normalize_base_url_optional
 
 PROXY_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ALLOWED_ORIGINS = ("https://localhost:3000", "https://localhost:8787")
+DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 
 
 def _truthy(raw: object) -> bool:
@@ -48,6 +49,8 @@ class Settings:
     max_history_chars: int
     tokenizer_encoding: str
     log_level: str
+    allow_remote_bind: bool = False
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -95,10 +98,22 @@ class Settings:
         max_context_chars = int(value("MAX_CONTEXT_CHARS", "160000"))
         context_window_tokens = int(value("API_CONTEXT_WINDOW_TOKENS", "0"))
         max_history_chars = int(value("MAX_HISTORY_CHARS", "24000"))
+        host = value("PROXY_HOST", "127.0.0.1")
+        allow_remote_bind = _truthy(env.get("WORD_AI_ASSIST_ALLOW_REMOTE"))
+        max_request_body_raw = value("MAX_REQUEST_BODY_BYTES", str(DEFAULT_MAX_REQUEST_BODY_BYTES))
+        try:
+            max_request_body_bytes = int(max_request_body_raw)
+        except ValueError as exc:
+            raise ValueError("MAX_REQUEST_BODY_BYTES must be an integer number of bytes") from exc
         tokenizer_encoding = value("TOKENIZER_ENCODING", "").strip()
         if len(tokenizer_encoding) > 80 or any(ord(char) < 32 for char in tokenizer_encoding):
             raise ValueError("TOKENIZER_ENCODING must be empty, 'auto', or a tiktoken encoding name up to 80 characters")
 
+        if not is_loopback_host(host) and not allow_remote_bind:
+            raise ValueError(
+                "PROXY_HOST must be a loopback address (127.0.0.1, localhost, or ::1). "
+                "Set WORD_AI_ASSIST_ALLOW_REMOTE=on only if you intentionally want network exposure."
+            )
         if max_tokens < 1:
             raise ValueError("API_MAX_TOKENS must be at least 1")
         if not (0 <= max_retries <= 10):
@@ -111,6 +126,8 @@ class Settings:
             raise ValueError("API_CONTEXT_WINDOW_TOKENS must be between 0 (disabled) and 10000000")
         if max_history_chars < 0:
             raise ValueError("MAX_HISTORY_CHARS cannot be negative")
+        if not (1024 <= max_request_body_bytes <= 256 * 1024 * 1024):
+            raise ValueError("MAX_REQUEST_BODY_BYTES must be between 1024 and 268435456 bytes")
 
         return cls(
             provider_name=value("API_PROVIDER", "Custom"),
@@ -124,7 +141,7 @@ class Settings:
             connect_timeout_seconds=float(value("API_CONNECT_TIMEOUT_SECONDS", "10")),
             max_retries=max_retries,
             retry_backoff_seconds=float(value("API_RETRY_BACKOFF_SECONDS", "0.75")),
-            host=value("PROXY_HOST", "127.0.0.1"),
+            host=host,
             port=port,
             proxy_tls=proxy_tls,
             ssl_certfile=env.get("PROXY_SSL_CERTFILE", "").strip(),
@@ -135,6 +152,8 @@ class Settings:
             max_history_chars=max_history_chars,
             tokenizer_encoding=tokenizer_encoding,
             log_level=value("LOG_LEVEL", "INFO").upper(),
+            allow_remote_bind=allow_remote_bind,
+            max_request_body_bytes=max_request_body_bytes,
         )
 
     def resolve_protocol(self) -> str:

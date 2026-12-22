@@ -42,6 +42,39 @@ def test_normalize_base_url_allows_http_only_for_loopback() -> None:
 @pytest.mark.parametrize(
     "raw",
     [
+        "https://169.254.169.254/latest",
+        "https://[fe80::1]/v1",
+        "https://0.0.0.0/v1",
+        "https://224.0.0.1/v1",
+        "https://metadata.google.internal/computeMetadata/v1",
+        "https://metadata.azure.com/v1",
+        "https://[fd00:ec2::254]/latest",
+        "https://100.100.100.200/latest",
+    ],
+)
+def test_normalize_base_url_blocks_metadata_link_local_multicast_and_unspecified(
+    raw: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS", "on")
+    with pytest.raises(ValueError, match="metadata|link-local|multicast|unspecified"):
+        normalize_base_url(raw)
+
+
+def test_normalize_base_url_requires_opt_in_for_private_network_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS", raising=False)
+    with pytest.raises(ValueError, match="WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS"):
+        normalize_base_url("https://10.0.0.5/v1")
+    with pytest.raises(ValueError, match="WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS"):
+        normalize_base_url("https://192.168.1.20/v1")
+    monkeypatch.setenv("WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS", "on")
+    assert normalize_base_url("https://10.0.0.5/v1") == "https://10.0.0.5/v1"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
         "",
         "ftp://api.example.test/v1",
         "https://",

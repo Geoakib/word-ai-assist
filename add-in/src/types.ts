@@ -36,6 +36,8 @@ export interface DocumentTable {
   /** Row-first cell text, normalized to plain text; may be truncated for very large tables. */
   rows: string[][];
   truncated: boolean;
+  total_rows?: number;
+  total_columns?: number;
 }
 
 export type AuxiliaryBlockKind = "header" | "footer" | "footnote" | "endnote" | "comment";
@@ -61,6 +63,7 @@ export interface ContextPayload {
   outline: OutlineEntry[];
   chunks: DocumentChunk[];
   tables: DocumentTable[];
+  total_tables_in_document?: number;
   auxiliary_blocks: AuxiliaryBlock[];
   truncated: boolean;
 }

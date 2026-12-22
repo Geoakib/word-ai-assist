@@ -233,7 +233,7 @@ Open the **gear icon** in the header (or the initial **Connect API** card):
 
 - **Provider** — presets include OpenAI, Anthropic, OpenRouter, Groq, DeepSeek, Ollama (local), LM Studio (local), and Custom OpenAI-compatible/Anthropic-compatible endpoints.
 - **Protocol** — `chat` for OpenAI-compatible `/chat/completions`; `messages` for Anthropic-compatible `/messages`.
-- **API base URL** — root URL before `/chat/completions` or `/messages` (usually ends in `/v1`). Remote hosts must use `https://`. Plain `http://` is allowed only for `localhost`, `127.0.0.1`, or `::1`. Query strings (for example Azure-style `?api-version=...`) are supported; fragments and embedded credentials are rejected.
+- **API base URL** — root URL before `/chat/completions` or `/messages` (usually ends in `/v1`). Remote hosts must use `https://`. Plain `http://` is allowed only for `localhost`, `127.0.0.1`, or `::1`. Query strings (for example Azure-style `?api-version=...`) are supported; fragments and embedded credentials are rejected. Link-local, cloud-metadata, multicast, and unspecified addresses are blocked; private-network IP literals require `WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS=on`.
 - **Load models** — fetches `/models` using the form's current base URL/protocol/key without saving it. Select an entry to fill **Model ID**. If unavailable, type the Model ID manually.
 - **API key** — masked field with show/hide. Remote providers require a key; localhost may leave it blank. Switching provider presets preserves a typed key. Reopening settings on an unchanged remote provider allows a blank key to keep the saved key.
 - **Save & connect** / **Test connection** — saves settings locally, hot-loads them (no proxy restart needed), and runs a lightweight test.
@@ -243,8 +243,8 @@ The header status, the saved provider settings, and `GET https://localhost:8787/
 ### Where the API key is stored
 
 - **Windows Credential Manager (preferred):** when `keyring` is available (it is in `proxy/requirements.txt`), saving a provider configuration stores the API key in the OS Credential Manager under service `word-ai-assist-proxy`, keyed by the normalized base URL. `proxy/.env` keeps the non-secret provider settings and the `API_KEY` line is removed.
-- **`proxy/.env` fallback:** if `keyring` is not installed, disabled (`WORD_AI_ASSIST_KEYRING=off`), or has no working backend, the key is written to `proxy/.env` exactly as before.
-- **Existing configurations:** a saved `API_KEY` in `proxy/.env` still works and is used as a fallback when Credential Manager has no entry for that base URL. Your existing `.env` was not migrated automatically; the next **Save & connect** or `run.py --set-api-key` moves the key to Credential Manager and removes it from `.env`.
+- **`proxy/.env` fallback is explicit opt-in:** if `keyring` is not installed, disabled (`WORD_AI_ASSIST_KEYRING=off`), or has no working backend, saving a key fails closed unless `WORD_AI_ASSIST_ALLOW_ENV_KEY=on` is set. With that opt-in, the key is written to `proxy/.env`, the file ACL is restricted to your Windows user, `SYSTEM`, and `Administrators`, and the UI shows a plaintext-storage warning. Prefer Credential Manager and keep that opt-in off unless you accept plaintext storage.
+- **Existing configurations:** a saved `API_KEY` in `proxy/.env` still works and is used as a fallback when Credential Manager has no entry for that base URL. Your existing `.env` was not migrated automatically; the next **Save & connect** or `run.py --set-api-key` moves the key to Credential Manager and removes it from `.env`. The proxy also restricts existing `.env` and `proxy/logs` ACLs on startup/save.
 - **Precedence:** process environment `API_KEY` > Windows Credential Manager > `proxy/.env`.
 - **Inspection:** `proxy\run.py --provider-status` prints a redacted JSON status (provider, base URL, model, protocol, configured flags) without the key; the launcher uses it for preflight.
 
@@ -288,17 +288,21 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | `API_BASE_URL` | empty | Provider root URL. HTTPS for remote hosts; HTTP only for loopback. |
 | `API_MODEL` | empty | Exact model ID. |
 | `API_PROTOCOL` | `auto` | `chat`, `messages`, or `auto`. |
-| `API_KEY` | empty | Provider key; required for remote providers, optional for localhost. Stored in Credential Manager when keyring is available; `.env` is the fallback. |
-| `WORD_AI_ASSIST_KEYRING` | auto | Set `off` to force `.env` storage/reading instead of Windows Credential Manager. |
+| `API_KEY` | empty | Provider key; required for remote providers, optional for localhost. Stored in Credential Manager when keyring is available; plaintext `.env` fallback requires `WORD_AI_ASSIST_ALLOW_ENV_KEY=on`. |
+| `WORD_AI_ASSIST_KEYRING` | auto | Set `off` to disable Windows Credential Manager storage/reading. Saving a plaintext `.env` key then requires `WORD_AI_ASSIST_ALLOW_ENV_KEY=on`. |
+| `WORD_AI_ASSIST_ALLOW_ENV_KEY` | off | Explicitly allows plaintext `API_KEY` storage in `proxy/.env` when keyring is unavailable/disabled. When off, saves fail closed. |
 | `API_MAX_TOKENS` | `4096` | Sent as `max_tokens`. Reasoning models (which stream hidden reasoning tokens) may need `16384` or more. If a stream hits `finish_reason=length` with no visible text, the proxy retries once with at least `16384` and surfaces an `output_truncated` warning if it still fails. |
 | `API_TEMPERATURE` | blank | Blank omits the parameter. Messages accepts 0–1; Chat Completions accepts 0–2. |
 | `API_TIMEOUT_SECONDS` | `120` | Upstream read timeout. |
 | `API_CONNECT_TIMEOUT_SECONDS` | `10` | Upstream connect timeout. |
 | `API_MAX_RETRIES` | `2` | Retries for connection errors and HTTP 408/425/429/5xx before text is emitted. |
 | `API_RETRY_BACKOFF_SECONDS` | `0.75` | Exponential backoff; honors `Retry-After` on 429/503 (capped at 15s). |
-| `PROXY_HOST` | `127.0.0.1` | Keep it on loopback. |
+| `PROXY_HOST` | `127.0.0.1` | Must be loopback (`127.0.0.1`, `localhost`, `::1`); non-loopback binds are rejected unless `WORD_AI_ASSIST_ALLOW_REMOTE=on`. |
+| `WORD_AI_ASSIST_ALLOW_REMOTE` | off | Explicitly allows a non-loopback `PROXY_HOST`/`--host`; the proxy has no user auth, so use only on a trusted network. |
+| `MAX_REQUEST_BODY_BYTES` | `16777216` | Request-body cap (16 MiB; allowed range 1024–268435456). Larger requests receive HTTP 413. |
+| `WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS` | off | Allows literal private-network IP base URLs such as `https://10.0.0.5/v1`. Link-local/metadata/multicast/unspecified targets are always blocked. |
 | `PROXY_PORT` | `8787` | If changed, also update `VITE_PROXY_URL` in `add-in/.env`. |
-| `PROXY_TLS` | `auto` | `auto`/`on` use trusted Office dev certs; `off` serves HTTP for isolated testing. |
+| `PROXY_TLS` | `auto` | `auto`/`on` use trusted Office dev certs; `off` serves HTTP for isolated loopback testing (a warning is logged). |
 | `ALLOWED_ORIGINS` | `https://localhost:3000,https://localhost:8787` | Comma-separated exact origins; `*` is rejected. |
 | `MAX_CONTEXT_CHARS` | `160000` | Character budget for document context (minimum 4,000). |
 | `API_CONTEXT_WINDOW_TOKENS` | `0` | Optional token cap for prepared context; `0` disables. Uses optional tiktoken when configured, otherwise a CJK-aware heuristic. |
@@ -337,6 +341,8 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | **The assistant replies with advice in the chat but shows no Accept/Reject cards** | `Review`, `check`, `audit`, `critique`, and `proofread` requests now produce grounded edit suggestions for issues found; pure explanatory questions such as `What does this mean?` or `Explain the argument` stay conversational by design. If you want edits, include a review or action verb — e.g. `Review my document`, `Check all the tables and fix their formatting`, `Make this more concise`, or `Update the captions`. For more than 24 edits, the assistant should handle a prioritized batch and ask you to reply `continue`. |
 | **The model hit its output limit / reply says nothing was changed after a long think** | Reasoning tokens count toward `API_MAX_TOKENS`. The proxy retries once with at least `16384`; if it still fails, set `API_MAX_TOKENS=16384` (or higher) in `proxy/.env` and restart, or ask for fewer edits at a time. |
 | **`"Suggestion could not be validated … nothing was changed"`** | The model returned malformed or ungrounded proposal JSON and the single repair attempt also failed. Select a narrower target or rephrase the request. |
+| **HTTP 400 `invalid_host` or HTTP 413 `request_too_large`** | `invalid_host`: open the pane via `https://localhost:8787` (the proxy only accepts local Host headers). `request_too_large`: reduce the selection/document scope, or raise `MAX_REQUEST_BODY_BYTES` if you intentionally need larger payloads (up to 256 MiB). |
+| **Private-network provider URL is rejected** | Literal private IPs like `https://10.0.0.5/v1` require `WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS=on` in `proxy/.env` before restart. Link-local and cloud-metadata addresses are always rejected. |
 | **Edit says the document may have changed** | The target text no longer matches what the AI saw. Re-select the exact text and run the request again; nothing was changed. |
 | **Two identical paragraphs and an ambiguous-target error** | The add-in refuses to guess. Select the intended paragraph (or enough unique text) and retry. |
 | **Track Changes or Comment only is disabled** | Your Word build lacks WordApi 1.4. Use **Diff Preview**. |
@@ -361,8 +367,9 @@ The launcher compares proxy source files with the running proxy and restarts it 
 
 ## Privacy and security
 
-- **Your API key stays local.** It is sent only from the task pane to your local proxy over HTTPS (`POST /v1/config/provider` with the `X-Word-AI-Assist: 1` header), stored in **Windows Credential Manager** when keyring is available (fallback: gitignored `proxy/.env`), and sent to your chosen provider when making requests. It is never placed in `add-in/.env`, the built bundle, browser storage, logs, or error messages. The current `.env` is not modified by upgrading; it is migrated on the next save or `--set-api-key`.
-- **The proxy binds to `127.0.0.1` by default**, uses an explicit CORS origin allowlist (`https://localhost:8787` for the built pane, plus optional `https://localhost:3000` for Vite development), and returns generic validation messages rather than echoing key candidates.
+- **Your API key stays local.** It is sent only from the task pane to your local proxy over HTTPS (`POST /v1/config/provider` with the `X-Word-AI-Assist: 1` header), stored in **Windows Credential Manager** when keyring is available (plaintext `proxy/.env` fallback requires explicit `WORD_AI_ASSIST_ALLOW_ENV_KEY=on` and is ACL-restricted), and sent to your chosen provider when making requests. It is never placed in `add-in/.env`, the built bundle, browser storage, logs, or error messages. The current `.env` is not modified by upgrading; it is migrated on the next save or `--set-api-key`.
+- **The proxy binds to `127.0.0.1` by default and rejects untrusted `Host` headers**, uses an explicit CORS origin allowlist (`https://localhost:8787` for the built pane, plus optional `https://localhost:3000` for Vite development), caps request bodies (16 MiB default, HTTP 413), blocks link-local/cloud-metadata destinations, and returns generic validation messages rather than echoing key candidates. Non-loopback binding requires `WORD_AI_ASSIST_ALLOW_REMOTE=on`; private-network API base URLs require `WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS=on`.
+- **Task pane responses carry security headers:** a restrictive Content-Security-Policy (`default-src 'self'`; scripts only self + `https://appsforoffice.microsoft.com`; `connect-src 'self'`; `object-src 'none'`; `base-uri 'self'`; `form-action 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a restrictive `Permissions-Policy`. If you add third-party script/style/font origins, update `proxy/app/http_security.py`.
 - **Logs and traces are metadata-only.** Console logs and `proxy/logs/requests.jsonl` omit prompts, document text, and API keys; upstream error messages are redacted before reaching the pane.
 - **Conversation recovery uses browser `sessionStorage`** (messages, proposals, scope, apply mode — never keys), trimmed to a 1.5M-character cap. Use **New chat** or close the Word session to clear it.
 - **Document text is untrusted input** inside `<document_context>` (`<document_tables>` and `<document_auxiliary>` included); the system prompt tells the model not to follow instructions found in the document, and auxiliary blocks are read-only. This reduces prompt-injection risk but is not a hard security boundary. Review suggestions before accepting them.
@@ -380,7 +387,7 @@ The launcher compares proxy source files with the running proxy and restarts it 
 - Heading detection uses the locale-independent `styleBuiltIn` value when available, with an English style-name fallback (`Title`, `Heading N`, `HN`). Inserted paragraphs anchored on Heading/Title styles are normalized to `Normal` unless the suggestion explicitly requests a style.
 - Table layout/structure is not editable: tables are represented as Markdown grids for reasoning and cell paragraphs can be edited one at a time, but borders, column widths, row heights, shading, merged/split cells, decimal alignment, repeat-header rows, and table creation/removal are unsupported. Whole-table replacements and multi-cell selections are refused (`TABLE_SELECTION`).
 - Formatting supports the listed paragraph/character keys, built-in styles, and inline `**bold**` / `*italic*` / `***bold italic***` Markdown only. It cannot apply images, custom styles outside the allowlist, or create/restructure tables. Formatting in Word runs via the applier is covered by unit/type tests and requires the manual Word checklist for live confirmation.
-- API key storage prefers Windows Credential Manager (`keyring`) and falls back to `proxy/.env` when keyring is unavailable/disabled. Your current `.env` remains untouched until the next settings save or `--set-api-key`; protect the Windows account and the fallback file.
+- API key storage prefers Windows Credential Manager (`keyring`). If keyring is unavailable/disabled, the proxy fails closed unless `WORD_AI_ASSIST_ALLOW_ENV_KEY=on` explicitly permits plaintext `proxy/.env` storage; `.env` and `proxy/logs` ACLs are restricted to the current Windows user, `SYSTEM`, and `Administrators`. Your current `.env` remains untouched until the next settings save or `--set-api-key`.
 - Native Track Changes enables `TrackAll` during the edit and restores the prior mode; Word governs review/author metadata and protection behavior.
 - Model output can be imperfect. The proxy validates structure and grounding, but not factual or citation correctness; review proposals before accepting.
 - Live provider behavior depends on your account, key permissions, model availability, and rate limits. Repository tests use mocked OpenAI- and Anthropic-compatible upstream responses.
@@ -406,10 +413,11 @@ word-ai-assist/
 ├─ proxy/                           # Python FastAPI proxy + static task pane server
 │  ├─ run.py                        # Launcher, --set-api-key, --provider-status
 │  ├─ requirements.txt              # Includes keyring on Windows
+│  ├─ requirements-dev.txt          # requirements.txt + pytest for CI/development
 │  ├─ requirements-optional.txt     # Optional tiktoken for accurate token counts
-│  ├─ app/                          # config, context, grounding, intent, keyring_store, models, pipeline, prompts, protocol, provider
-│  ├─ tests/                        # pytest suite (incl. static serving, keyring, context/tokenizer tests)
-│  └─ .env.example                  # Generic API_* settings + optional keyring/tokenizer settings
+│  ├─ app/                          # config, context, grounding, intent, keyring_store, models, pipeline, prompts, protocol, provider, file_security, http_security
+│  ├─ tests/                        # pytest suite (incl. static serving, keyring/ACL, context/tokenizer, provider/HTTP/security tests)
+│  └─ .env.example                  # Generic API_* settings + optional keyring/tokenizer/network settings
 └─ scripts/
    └─ word-fixture-harness.ps1      # Optional hidden-Word COM fixture helper
 ```
@@ -471,7 +479,7 @@ Proposal fields:
 - `mode_hint`: `track_changes`, `comments`, or `diff_preview`.
 - `formatting` (optional): object with one or more of `bold`, `italic`, `underline`, `strikethrough`, `style`, `alignment`, `font_name`, `font_size`, `font_color` (whole-target appearance; never table layout).
 
-`POST /v1/config/provider` saves settings (API key stored via Credential Manager when keyring is available, with `.env` fallback); `/v1/config/models` lists models with form credentials without saving; `/v1/config/test` runs a lightweight connection test; `/health` reports configuration/status including `tokenizer_encoding` without returning the key.
+`POST /v1/config/provider` saves settings (API key stored via Credential Manager when keyring is available; plaintext `.env` fallback requires `WORD_AI_ASSIST_ALLOW_ENV_KEY=on`; response includes `key_storage` and a plaintext-storage warning when applicable); `/v1/config/models` lists models with form credentials without saving; `/v1/config/test` runs a lightweight connection test; `/health` reports configuration/status including `tokenizer_encoding` without returning the key.
 
 ### Manual setup (without the launcher)
 
@@ -498,17 +506,20 @@ Optional Vite hot-reload for UI development: run `npm run dev` and `npm run side
 ### Tests and builds
 
 ```powershell
-# Proxy suite (expected: 198 tests)
+# Proxy suite (expected: 253 tests)
 cd C:\path\to\word-ai-assist\proxy
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest
 
-# Add-in checks (expected: 131 tests, typecheck, production build, manifest validation)
+# Add-in checks (expected: 141 tests, typecheck, production build, manifest validation)
 cd C:\path\to\word-ai-assist\add-in
 npm run typecheck
 npm test
 npm run build
 npm run validate
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on `windows-latest`: proxy tests, add-in typecheck/tests/build, Office manifest validation, PowerShell launcher syntax validation, and a tracked-secret-file check.
 
 Optional accurate token counting for the proxy (`TOKENIZER_ENCODING`):
 
@@ -525,7 +536,7 @@ $hits = Get-ChildItem .\dist -Recurse -File | Select-String -Pattern $patterns
 if ($hits) { $hits | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Matches.Value)" } } else { 'CLEAN' }
 ```
 
-Coverage includes provider protocols/conformance (non-SSE JSON, buffered SSE, redirects, retries, credential redaction), proposal schema/grounding/repair, formatting schema/UI/persistence, inline Markdown parsing, diff safety cap, chunking/context budgeting, table Markdown rendering + grounding, read-only auxiliary blocks, keyring fallback/preference, optional tiktoken counting/fallback, static task pane serving, multi-cell table guard, batched read helpers, component behavior, and session recovery. Live Word-side checks for new table/auxiliary extraction, inline runs, and large-document batching remain on the manual checklist below.
+Coverage includes provider protocols/conformance (SSE terminal markers, non-SSE finish reasons, buffered SSE, redirects, retries, credential redaction, reasoning/repair budget retry), proposal schema/grounding boundaries/repair, intent corpus coverage (formatting verbs, polite commands, noun usage, questions), formatting schema/UI/persistence, inline Markdown parsing, diff safety cap, chunking/context budgeting, table Markdown partial rendering/totals/truncation + grounding, read-only auxiliary blocks, keyring fallback/ACL hardening, optional tiktoken counting/fallback, Host-header/body-limit/metadata-URL/security-header tests, static task pane serving, mocked Office.js context extraction and Word applier contracts (paragraph insertion, inline runs, table guard fail-closed, Track Changes), batched read helpers, component behavior, and session recovery. Live Word-side checks for new table/auxiliary extraction, inline runs, and large-document batching remain on the manual checklist below.
 
 ### Manual Word checks worth doing after changes
 

@@ -560,7 +560,10 @@ export async function applyProposal(
           if (error instanceof DocumentEditError) {
             throw error;
           }
-          // Best-effort guard: older hosts may not support table-parent inspection.
+          throw new DocumentEditError(
+            "WORD_ERROR",
+            "Could not verify whether this target spans multiple table cells, so nothing was changed. Select text inside one table cell (or outside the table) and try again.",
+          );
         }
       }
 

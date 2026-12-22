@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
+from .file_security import allow_plaintext_env_key, secure_file
 from .keyring_store import delete_api_key as delete_keyring_api_key
 from .keyring_store import set_api_key as set_keyring_api_key
 
@@ -24,6 +25,63 @@ PROVIDER_ENV_FIELDS: dict[str, str] = {
 _ENV_TO_FIELD = {env: field for field, env in PROVIDER_ENV_FIELDS.items()}
 _FIELD_ORDER = ("provider", "base_url", "model", "protocol", "api_key")
 _ENDPOINT_SUFFIXES = ("/chat/completions", "/messages")
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.com",
+        "instance-data",
+    }
+)
+_BLOCKED_IPS = frozenset({"100.100.100.200"})
+_BLOCKED_NETWORKS = (
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def _truthy_env(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _allow_private_base_urls() -> bool:
+    return _truthy_env("WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS")
+
+
+def _ip_from_host(hostname: str):  # noqa: ANN202
+    normalized = hostname.strip().strip("[]")
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _is_blocked_destination(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    normalized = hostname.strip().strip("[]").lower().rstrip(".")
+    if normalized in _BLOCKED_HOSTNAMES:
+        return True
+    address = _ip_from_host(normalized)
+    if address is None:
+        return False
+    if str(address) in _BLOCKED_IPS:
+        return True
+    if any(address in network for network in _BLOCKED_NETWORKS if network.version == address.version):
+        return True
+    return bool(address.is_link_local or address.is_unspecified or address.is_multicast)
+
+
+def _is_private_non_loopback(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    address = _ip_from_host(hostname)
+    if address is None:
+        return False
+    return bool(address.is_private and not address.is_loopback)
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -77,6 +135,15 @@ def normalize_base_url(raw: str) -> str:
         raise ValueError("API base URL must not include a fragment.")
     if len(parsed.query) > 1024:
         raise ValueError("API base URL query string is too long (maximum 1024 characters).")
+    if _is_blocked_destination(parsed.hostname):
+        raise ValueError(
+            "API base URL host is a link-local, metadata, multicast, or unspecified address and is not allowed."
+        )
+    if _is_private_non_loopback(parsed.hostname) and not _allow_private_base_urls():
+        raise ValueError(
+            "Private-network API base URLs require explicit opt-in with "
+            "WORD_AI_ASSIST_ALLOW_PRIVATE_BASE_URLS=on."
+        )
     if parsed.scheme == "http" and not is_loopback_host(parsed.hostname):
         raise ValueError("Remote API base URLs must use https://. Plain http:// is allowed only for localhost, 127.0.0.1, or ::1.")
 
@@ -235,10 +302,11 @@ def _update_env_file(
     finally:
         if temporary.exists():
             temporary.unlink(missing_ok=True)
-    try:
-        os.chmod(target, 0o600)
-    except OSError:
-        pass
+    if not secure_file(target):
+        raise OSError(
+            "Could not restrict permissions on the provider settings file. "
+            "Run the proxy from a normal user profile or check file ownership, then try again."
+        )
     return target
 
 
@@ -265,7 +333,8 @@ def save_provider_config_with_storage(
 ) -> tuple[Path, KeyStorage]:
     """Save provider settings; store API_KEY in Credential Manager when available.
 
-    Falls back to writing API_KEY into proxy/.env when keyring is unavailable/disabled.
+    Falls back to writing API_KEY into proxy/.env only when the operator explicitly
+    sets WORD_AI_ASSIST_ALLOW_ENV_KEY=on. Otherwise a missing keyring fails closed.
     """
     values = {field: config[field] for field in _FIELD_ORDER}
     api_key = values.get("api_key", "").strip()
@@ -280,6 +349,13 @@ def save_provider_config_with_storage(
             remove_fields={"api_key"},
         )
         return target, "keyring"
+
+    if api_key and not allow_plaintext_env_key():
+        raise OSError(
+            "Secure API key storage (Windows Credential Manager) is unavailable or disabled. "
+            "Re-enable keyring, or explicitly set WORD_AI_ASSIST_ALLOW_ENV_KEY=on to allow "
+            "plaintext storage in proxy/.env. Nothing was saved."
+        )
 
     if not api_key and base_url and delete_keyring_api_key(base_url):
         target = _update_env_file(
@@ -322,6 +398,12 @@ def save_api_key_with_storage(
             remove_fields={"api_key"},
         )
         return target, "keyring"
+    if not allow_plaintext_env_key():
+        raise OSError(
+            "Secure API key storage (Windows Credential Manager) is unavailable or disabled. "
+            "Re-enable keyring, or explicitly set WORD_AI_ASSIST_ALLOW_ENV_KEY=on to allow "
+            "plaintext storage in proxy/.env. Nothing was saved."
+        )
     target = _update_env_file({"api_key": normalized}, env_path=env_path, template_path=template_path)
     return target, "env"
 

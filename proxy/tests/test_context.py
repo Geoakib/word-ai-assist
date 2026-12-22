@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 import types
 
@@ -68,7 +69,10 @@ def test_full_document_renders_tables_as_markdown_and_tracks_usage() -> None:
     prepared = prepare_context(context, "household resident frequency", 20_000)
 
     assert "<document_tables" in prepared.text
-    assert '<table id="table-1" rows="2" columns="3" truncated="false">' in prepared.text
+    assert (
+        '<table id="table-1" rows="2" total_rows="2" columns="3" total_columns="3" truncated="false">'
+        in prepared.text
+    )
     assert "| Col 1 | Col 2 | Col 3 |" in prepared.text
     assert "| --- | --- | --- |" in prepared.text
     assert "| 1. = Household Resident | Frequency \\| Percent | Valid Percent |" in prepared.text
@@ -120,6 +124,74 @@ def test_full_document_table_budget_includes_larger_table_payloads() -> None:
     assert prepared.meta["truncated"] is False
     assert "| Household row 99 " in prepared.text
     assert len(prepared.text) <= 20_000
+
+
+def test_oversized_table_is_partially_rendered_instead_of_omitted() -> None:
+    rows = [
+        [f"Household row {i} " + ("detail " * 20), f"value-{i}"]
+        for i in range(60)
+    ]
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[make_chunk(0, "Narrative paragraph around the results.")],
+        tables=[{"id": "table-1", "rows": rows, "truncated": False}],
+    )
+    prepared = prepare_context(context, "household rows", 6_000)
+
+    assert len(prepared.text) <= 6_000
+    assert prepared.meta["tables_used"] == 1
+    assert prepared.meta["truncated"] is True
+    assert '<document_tables selected="1" total="1" truncated="true">' in prepared.text
+    assert '<table id="table-1"' in prepared.text
+    assert 'total_rows="60"' in prepared.text
+    match = re.search(r'<table id="table-1" rows="(\d+)" total_rows="60"', prepared.text)
+    assert match is not None
+    rendered_rows = int(match.group(1))
+    assert 0 < rendered_rows < 60
+    assert 'truncated="true">' in prepared.text
+
+
+def test_oversized_first_table_row_is_cell_truncated_to_fit() -> None:
+    wide_row = ["A" * 4_000, "B" * 4_000]
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[],
+        tables=[{"id": "table-1", "rows": [wide_row], "truncated": False}],
+    )
+    prepared = prepare_context(context, "wide table", 4_000)
+
+    assert len(prepared.text) <= 4_000
+    assert prepared.meta["tables_used"] == 1
+    assert "<document_tables" in prepared.text
+    assert "…[truncated]…" in prepared.text
+    assert "<table id=\"table-1\" rows=\"1\" total_rows=\"1\" columns=\"2\"" in prepared.text
+
+
+def test_document_table_total_reports_tables_omitted_by_frontend_cap() -> None:
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[make_chunk(0, "Narrative paragraph.")],
+        tables=[{"id": "table-1", "rows": [["Header", "Value"], ["A", "1"]], "truncated": False}],
+        total_tables_in_document=60,
+    )
+    prepared = prepare_context(context, "review all tables", 20_000)
+
+    assert prepared.meta["tables_total"] == 60
+    assert prepared.meta["tables_used"] == 1
+    assert prepared.meta["truncated"] is True
+    assert '<document_tables selected="1" total="60" truncated="true">' in prepared.text
 
 
 def test_full_document_renders_auxiliary_blocks_as_read_only_reference() -> None:

@@ -41,17 +41,29 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _context_haystack(context: ContextPayload) -> str:
-    table_cells = [cell for table in context.tables for row in table.rows for cell in row]
-    parts = [
-        context.selection,
-        context.cursor_paragraph,
-        *context.preceding_paragraphs,
-        *context.following_paragraphs,
-        *(chunk.text for chunk in context.chunks),
-        *table_cells,
-    ]
-    return _norm("\n\n".join(part for part in parts if part))
+def _paragraph_units(context: ContextPayload) -> set[str]:
+    units: list[str] = []
+    for text in (context.cursor_paragraph, *context.preceding_paragraphs, *context.following_paragraphs):
+        if text and text.strip():
+            units.append(text)
+    for chunk in context.chunks:
+        for paragraph in re.split(r"\n{2,}", chunk.text):
+            if paragraph.strip():
+                units.append(paragraph)
+    normalized = (_norm(unit) for unit in units)
+    return {unit for unit in normalized if unit}
+
+
+def _table_cell_units(context: ContextPayload) -> set[str]:
+    cells = (
+        cell
+        for table in context.tables
+        for row in table.rows
+        for cell in row
+        if cell and cell.strip()
+    )
+    normalized = (_norm(cell) for cell in cells)
+    return {cell for cell in normalized if cell}
 
 
 def _requests_document_end(user_request: str) -> bool:
@@ -76,7 +88,9 @@ def validate_grounding(
     """
     errors: list[str] = []
     selection_key = _norm(context.selection)
-    haystack = _context_haystack(context)
+    paragraph_units = _paragraph_units(context)
+    table_cell_units = _table_cell_units(context)
+    has_content = bool(selection_key or paragraph_units or table_cell_units)
 
     for index, proposal in enumerate(envelope.proposals):
         prefix = f"proposals[{index}]"
@@ -84,7 +98,7 @@ def validate_grounding(
 
         if proposal.target_scope in _EMPTY_EXCERPT_INSERTIONS:
             if proposal.target_scope == "insert_at_end":
-                if haystack and not _requests_document_end(user_request):
+                if has_content and not _requests_document_end(user_request):
                     errors.append(
                         f"{prefix}.target_scope: 'insert_at_end' is only valid for an empty document or an "
                         "explicit request to add at the end of the document; for a paragraph or selected text, "
@@ -112,7 +126,10 @@ def validate_grounding(
                         f"{prefix}.original_excerpt: must match the selected text exactly for "
                         f"'{proposal.target_scope}'"
                     )
-            elif not ((selection_key and excerpt_key == selection_key) or (excerpt_key and excerpt_key in haystack)):
+            elif not (
+                (selection_key and excerpt_key == selection_key)
+                or (excerpt_key and excerpt_key in paragraph_units)
+            ):
                 errors.append(
                     f"{prefix}.original_excerpt: to {before_or_after}, must match the selected text or a "
                     "verbatim full paragraph from the supplied document context"
@@ -151,9 +168,12 @@ def validate_grounding(
                 )
             continue
 
-        if not excerpt_key or excerpt_key not in haystack:
+        if not excerpt_key or (
+            excerpt_key not in paragraph_units and excerpt_key not in table_cell_units
+        ):
             errors.append(
-                f"{prefix}.original_excerpt: must be a verbatim full paragraph from the supplied document context"
+                f"{prefix}.original_excerpt: must be a verbatim full paragraph or one exact table cell "
+                "from the supplied document context"
             )
 
     return errors

@@ -173,27 +173,55 @@ def _normalize_table_cell(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
 
 
-def _render_table(table: DocumentTable) -> str:
-    rows = [row for row in table.rows if row]
-    width = max((len(row) for row in rows), default=0)
+def _truncate_table_cell(text: str, limit: int | None) -> str:
+    if limit is None or limit <= 0 or len(text) <= limit:
+        return text
+    marker = "…[truncated]…"
+    if limit <= len(marker) + 4:
+        return text[:limit]
+    return text[: limit - len(marker)].rstrip() + marker
+
+
+def _render_table(
+    table: DocumentTable,
+    rows: list[list[str]] | None = None,
+    *,
+    width: int | None = None,
+    truncated: bool | None = None,
+    cell_limit: int | None = None,
+) -> str:
+    source_rows = table.rows if rows is None else rows
+    all_rows = [row for row in table.rows if row] if rows is None else [row for row in table.rows if row]
+    rendered_rows = [row for row in source_rows if row]
+    width = max((len(row) for row in all_rows), default=0) if width is None else width
+    width = max(width, max((len(row) for row in rendered_rows), default=0))
     if width == 0:
         return ""
 
     def render_cell(raw: str) -> str:
-        return _escape(_normalize_table_cell(raw)).replace("|", "\\|")
+        normalized = _normalize_table_cell(raw)
+        if cell_limit is not None and len(normalized) > cell_limit:
+            normalized = _truncate_table_cell(normalized, cell_limit)
+        return _escape(normalized).replace("|", "\\|")
 
     lines = [
         "| " + " | ".join(f"Col {i + 1}" for i in range(width)) + " |",
         "| " + " | ".join("---" for _ in range(width)) + " |",
     ]
-    for row in rows:
+    for row in rendered_rows:
         cells = [render_cell(cell) for cell in row]
         cells.extend("" for _ in range(width - len(cells)))
         lines.append("| " + " | ".join(cells) + " |")
 
+    total_rows = max(table.total_rows or 0, len(all_rows))
+    total_columns = max(table.total_columns or 0, width)
+    is_truncated = table.truncated if truncated is None else truncated
+    if len(rendered_rows) < len(all_rows):
+        is_truncated = True
     attrs = (
-        f'id="{_escape_attr(table.id)}" rows="{len(rows)}" columns="{width}" '
-        f'truncated="{str(table.truncated).lower()}"'
+        f'id="{_escape_attr(table.id)}" rows="{len(rendered_rows)}" total_rows="{total_rows}" '
+        f'columns="{width}" total_columns="{total_columns}" '
+        f'truncated="{str(is_truncated).lower()}"'
     )
     return "\n".join([f"<table {attrs}>", *lines, "</table>"])
 
@@ -228,42 +256,107 @@ def _score_table(
     return score
 
 
+def _table_total_count(context: ContextPayload, usable_count: int) -> int:
+    if context.scope == "full_document" and context.total_tables_in_document is not None:
+        return max(context.total_tables_in_document, usable_count)
+    return usable_count
+
+
 def _fit_tables_section(
     tables: list[DocumentTable],
     context: ContextPayload,
     query_terms: list[str],
     budget: int,
 ) -> tuple[str, int, bool]:
-    """Render tables as Markdown grids within budget; returns (section, used, truncated)."""
+    """Render tables as Markdown grids within budget; returns (section, used, truncated).
+
+    Oversized tables are rendered partially (as many full rows as fit, then a
+    cell-truncated first row) rather than dropped entirely.
+    """
     usable_tables = [table for table in tables if table.rows]
+    total_tables = _table_total_count(context, len(usable_tables))
     if not usable_tables or budget <= 0:
-        return "", 0, bool(usable_tables)
+        return "", 0, bool(usable_tables) or total_tables > 0
 
     wrapper_reserve = 160
     remaining = max(0, budget - wrapper_reserve)
     scores = [_score_table(table, context, query_terms) for table in usable_tables]
     order = sorted(range(len(usable_tables)), key=lambda index: (-scores[index], index))
+    table_widths = [
+        max((len(row) for row in table.rows if row), default=0)
+        for table in usable_tables
+    ]
     rendered: dict[int, str] = {}
+    partial_tables: set[int] = set()
 
     def assemble(selected: dict[int, str], truncated: bool) -> str:
         if selected:
             wrapper = (
-                f'<document_tables selected="{len(selected)}" total="{len(usable_tables)}" '
+                f'<document_tables selected="{len(selected)}" total="{total_tables}" '
                 f'truncated="{str(truncated).lower()}">'
             )
             return "\n".join([wrapper, *(selected[i] for i in sorted(selected)), "</document_tables>"])
-        return f'<document_tables selected="0" total="{len(usable_tables)}" truncated="true" />'
+        return f'<document_tables selected="0" total="{total_tables}" truncated="true" />'
 
     for index in order:
-        candidate = _render_table(usable_tables[index])
+        table = usable_tables[index]
+        width = table_widths[index]
+        candidate = _render_table(table, width=width)
         if not candidate:
             continue
         cost = len(candidate) + 1
         if cost <= remaining:
             rendered[index] = candidate
             remaining -= cost
+            continue
 
-    truncated = len(rendered) < len(usable_tables) or any(table.truncated for table in usable_tables)
+        rows_all = [row for row in table.rows if row]
+        if not rows_all or remaining <= 0:
+            continue
+
+        chosen: list[list[str]] = []
+        for row in rows_all:
+            trial = _render_table(table, [*chosen, row], width=width, truncated=True)
+            if len(trial) + 1 > remaining:
+                break
+            chosen.append(row)
+        if chosen:
+            candidate = _render_table(table, chosen, width=width, truncated=True)
+            if len(candidate) + 1 <= remaining:
+                rendered[index] = candidate
+                remaining -= len(candidate) + 1
+                partial_tables.add(index)
+                continue
+
+        # Even the first full row is too large: render the first row with
+        # progressively smaller per-cell text until it fits the remaining budget.
+        first_row = rows_all[0]
+        empty_row = [[""] * width]
+        base_cost = len(_render_table(table, empty_row, width=width, truncated=True)) + 1
+        if base_cost >= remaining:
+            continue
+        limit = max(8, (remaining - base_cost) // max(1, width) - 2)
+        partial: str | None = None
+        while limit >= 8:
+            trial = _render_table(table, [first_row], width=width, truncated=True, cell_limit=limit)
+            if len(trial) + 1 <= remaining:
+                partial = trial
+                break
+            next_limit = int(limit * 0.75)
+            if next_limit >= limit:
+                break
+            limit = max(8, next_limit)
+        if partial is not None:
+            rendered[index] = partial
+            remaining -= len(partial) + 1
+            partial_tables.add(index)
+
+    truncated = (
+        len(rendered) < len(usable_tables)
+        or len(rendered) < total_tables
+        or bool(partial_tables)
+        or any(table.truncated for table in usable_tables)
+    )
     section = assemble(rendered, truncated)
     if len(section) > budget:
         # Drop lowest-scoring tables until the section fits.
@@ -275,7 +368,7 @@ def _fit_tables_section(
             if len(section) <= budget:
                 break
     if len(section) > budget:
-        return "", 0, bool(usable_tables)
+        return "", 0, bool(usable_tables) or total_tables > 0
     return section, len(rendered), truncated
 
 
@@ -804,7 +897,7 @@ def _prepare_full_document(
         "outline_entries": len(outline_lines),
         "outline_truncated": outline_truncated,
         "surrounding_paragraphs_used": 0,
-        "tables_total": len(context.tables),
+        "tables_total": _table_total_count(context, len(context.tables)),
         "tables_used": tables_used,
         "auxiliary_blocks_total": len(context.auxiliary_blocks),
         "auxiliary_blocks_used": auxiliary_used,

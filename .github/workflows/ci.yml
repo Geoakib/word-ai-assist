@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: add-in/package-lock.json
+
+      - name: Install proxy dependencies
+        run: |
+          python -m venv proxy/.venv
+          proxy/.venv/Scripts/python.exe -m pip install --upgrade pip
+          proxy/.venv/Scripts/python.exe -m pip install -r proxy/requirements-dev.txt
+
+      - name: Run proxy tests
+        working-directory: proxy
+        run: .\.venv\Scripts\python.exe -m pytest -q
+
+      - name: Install add-in dependencies
+        working-directory: add-in
+        run: npm ci --include=dev --no-audit --no-fund
+
+      - name: Typecheck and run add-in tests
+        working-directory: add-in
+        run: |
+          npm run typecheck
+          npm test -- --run
+
+      - name: Build production task pane
+        working-directory: add-in
+        run: npm run build
+
+      - name: Validate Office manifest
+        working-directory: add-in
+        run: npm run validate
+
+      - name: Check PowerShell launcher syntax
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path .\start-word.ps1),
+            [ref]$null,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "start-word.ps1 parsed successfully."
+
+      - name: Reject tracked or present secret files
+        run: |
+          $bad = git ls-files | Where-Object { $_ -match '(^|/)\.env($|\.)' -and $_ -notmatch '\.env\.example$' }
+          if ($bad) {
+            Write-Error "Sensitive files are tracked: $($bad -join ', ')"
+            exit 1
+          }
+          if (Test-Path proxy\.env) {
+            Write-Error "Unexpected proxy/.env exists in the CI checkout"
+            exit 1
+          }
+          Write-Host "Sensitive-file check passed."

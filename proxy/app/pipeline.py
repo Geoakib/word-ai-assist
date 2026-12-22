@@ -47,6 +47,10 @@ def _retry_output_budget(settings: Settings) -> int:
     return max(settings.max_tokens, _RETRY_OUTPUT_BUDGET_MIN)
 
 
+def _is_length_finish(finish_reason: str | None) -> bool:
+    return (finish_reason or "").strip().lower() in {"length", "max_tokens"}
+
+
 def _merge_usage(usage: dict[str, int | None], event: UsageUpdate) -> None:
     if event.input_tokens is not None:
         usage["input_tokens"] = event.input_tokens
@@ -67,8 +71,22 @@ async def _attempt_repair(
     max_tokens: int | None = None,
 ) -> tuple[ProposalEnvelope | None, str | None]:
     system, messages = build_repair_messages(prepared, draft, validation_error, user_request, original_payload)
+    repair_finish_reason: str | None = None
     try:
-        raw = await client.complete(system, messages, session_id, max_tokens=max_tokens)
+        raw, repair_finish_reason = await client.complete_with_finish(
+            system, messages, session_id, max_tokens=max_tokens
+        )
+        if _is_length_finish(repair_finish_reason):
+            retry_budget = max(max_tokens or 0, _RETRY_OUTPUT_BUDGET_MIN)
+            if retry_budget > (max_tokens or 0):
+                logger.warning(
+                    "repair response hit output limit (finish=%s); retrying with max_tokens=%s",
+                    repair_finish_reason,
+                    retry_budget,
+                )
+                raw, repair_finish_reason = await client.complete_with_finish(
+                    system, messages, session_id, max_tokens=retry_budget
+                )
         repaired = parse_envelope(raw)
         grounding_errors = validate_grounding(repaired, context, user_request)
         if grounding_errors:
@@ -77,8 +95,11 @@ async def _attempt_repair(
             )
         return repaired, None
     except ProposalFormatError as exc:
-        logger.warning("repair output still failed validation: %s", exc)
-        return None, str(exc)
+        message = str(exc)
+        if _is_length_finish(repair_finish_reason):
+            message = f"{message} (repair response hit the output token limit)"
+        logger.warning("repair output still failed validation: %s", message)
+        return None, message
     except ProviderError as exc:
         logger.warning("repair call failed: code=%s status=%s", exc.code, exc.status)
         return None, exc.message
@@ -190,7 +211,7 @@ async def run_assistant_stream(
             yield ("delta", {"text": remaining_prose})
         draft = "".join(draft_parts)
 
-        if finish_reason == "length" and not draft and stream_attempt == 0:
+        if _is_length_finish(finish_reason) and not draft and stream_attempt == 0:
             retry_budget = _retry_output_budget(settings)
             if retry_budget > settings.max_tokens:
                 logger.warning(
@@ -254,7 +275,7 @@ async def run_assistant_stream(
         )
         trace.update(repair_attempted=True, repair_validation_error=repair_error)
         repair_max_tokens = (
-            _retry_output_budget(settings) if finish_reason == "length" else None
+            _retry_output_budget(settings) if _is_length_finish(finish_reason) else None
         )
         repaired_envelope, failure = await _attempt_repair(
             client,
@@ -299,7 +320,7 @@ async def run_assistant_stream(
         proposal_count += 1
         yield ("proposal", record.model_dump(mode="json"))
 
-    if finish_reason == "length" and not records and "output_truncated" not in warning_codes:
+    if _is_length_finish(finish_reason) and "output_truncated" not in warning_codes:
         warning_codes.append("output_truncated")
         yield ("warning", {"code": "output_truncated", "message": _OUTPUT_TRUNCATED_WARNING})
     elif not upstream_text_received and not records:
