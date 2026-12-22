@@ -19,6 +19,16 @@ describe("heading detection and outline", () => {
     expect(detectHeadingLevel(undefined)).toBeNull();
   });
 
+  it("uses styleBuiltIn for headings when localized style names do not match English", () => {
+    expect(detectHeadingLevel("Überschrift 1", "Heading1")).toBe(1);
+    expect(detectHeadingLevel("Título", "Title")).toBe(0);
+    expect(detectHeadingLevel("Heading 3", "Heading2")).toBe(2);
+    expect(detectHeadingLevel("Titre 4", "Other")).toBeNull();
+    expect(buildOutline(["Einleitung", "Methode"], ["Überschrift 1", "Benutzerdefiniert"], ["Heading1", "Normal"])).toEqual([
+      { index: 1, level: 1, text: "Einleitung" },
+    ]);
+  });
+
   it("builds a 1-based outline and skips empty headings and body paragraphs", () => {
     const paragraphs = ["Grant Proposal", "Overview", "", "Methods", "Detail", "Results"];
     const styles = ["Title", "Heading 1", "Heading 1", "heading 2", "Normal", "Heading 1"];

@@ -9,7 +9,6 @@
   },
   "scripts": {
     "dev": "vite",
-    "dev-server": "vite",
     "build": "npm run typecheck && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json --noEmit",
@@ -18,7 +17,8 @@
     "certs:install": "office-addin-dev-certs install",
     "certs:uninstall": "office-addin-dev-certs uninstall",
     "validate": "office-addin-manifest validate manifest.xml",
-    "sideload": "office-addin-debugging start manifest.xml desktop --app word --no-debug --dev-server-port 3000",
+    "sideload": "office-addin-debugging start manifest.xml desktop --app word --no-debug --no-live-reload",
+    "sideload:dev": "office-addin-debugging start manifest.xml desktop --app word --no-debug --dev-server \"npm run dev\" --dev-server-port 3000",
     "stop": "office-addin-debugging stop manifest.xml"
   },
   "dependencies": {

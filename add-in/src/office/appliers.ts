@@ -1,5 +1,11 @@
 import type { AlignmentName, ContextSnapshot, EditProposal, FormattingSpec } from "../types";
 import { describeFormatting } from "../lib/format";
+import {
+  describeInlineFormatting,
+  parseInlineMarkdown,
+  stripInlineMarkdown,
+  type InlineSegment,
+} from "./inlineFormat";
 import { isWordApiSupported } from "./capabilities";
 import {
   canonicalText,
@@ -164,20 +170,31 @@ async function findUniqueSearchRange(
 }
 
 function commentBody(proposal: EditProposal): string {
-  const proposed = canonicalText(proposal.proposed_text).trim();
+  const rawProposed = proposal.proposed_text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  const proposed = stripInlineMarkdown(canonicalText(rawProposed)).trim();
   const formatting = describeFormatting(proposal.formatting);
-  const formattingLine = formatting.length > 0 ? `Suggested formatting: ${formatting.join(", ")}` : "";
+  const inlineFormatting = describeInlineFormatting(rawProposed);
+  const formattingLines = [
+    formatting.length > 0 ? `Suggested formatting: ${formatting.join(", ")}` : "",
+    inlineFormatting.length > 0
+      ? `Suggested inline formatting: ${inlineFormatting
+          .map((label) => label.replace(/^Inline /, "").toLowerCase())
+          .join(", ")}`
+      : "",
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
   const unchanged = proposed.length > 0 && matchKey(proposed) === matchKey(proposal.original_excerpt);
 
   let action: string;
   if (!proposed) {
     action = "Suggested action: Delete this text.";
-  } else if (unchanged && formattingLine) {
-    action = formattingLine;
+  } else if (unchanged && formattingLines) {
+    action = formattingLines;
   } else {
     action = `Suggested rewrite:\n${proposed}`;
-    if (formattingLine) {
-      action = `${action}\n\n${formattingLine}`;
+    if (formattingLines) {
+      action = `${action}\n\n${formattingLines}`;
     }
   }
   return `${action}\n\nRationale: ${proposal.rationale.trim()}`;
@@ -231,6 +248,9 @@ export async function applyProposal(
   const isGroundedInsertion = targetScope === "insert_before" || targetScope === "insert_after";
   const excerpt = canonicalText(proposal.original_excerpt).trim();
   const replacement = proposal.proposed_text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const parsedReplacement = parseInlineMarkdown(replacement);
+  const plainReplacement = parsedReplacement.map((segment) => segment.text).join("");
+  const replacementHasInlineFormatting = parsedReplacement.some((segment) => segment.bold || segment.italic);
 
   if (isInsertion) {
     if (!replacement.trim()) {
@@ -252,7 +272,10 @@ export async function applyProposal(
   const formatting = proposal.formatting;
   const formattingRequested = hasFormatting(formatting);
   const formattingOnly =
-    !isInsertion && formattingRequested && matchKey(replacement) === excerptKey;
+    !isInsertion &&
+    formattingRequested &&
+    !replacementHasInlineFormatting &&
+    matchKey(plainReplacement) === excerptKey;
 
   try {
     return await Word.run(async (context) => {
@@ -355,6 +378,74 @@ export async function applyProposal(
           for (const paragraph of paragraphs.items) {
             paragraph.alignment = WORD_ALIGNMENT[formatting.alignment];
           }
+        }
+      };
+
+      const inlineRanges: Array<{ range: Word.Range; bold: boolean; italic: boolean }> = [];
+      const insertSegments = (
+        target: Word.Range,
+        segments: InlineSegment[],
+        normalizeStyle: boolean,
+        applyInlineFormatting: boolean,
+      ): Word.Range[] => {
+        const textSegments = segments.filter((segment) => segment.text.length > 0);
+        if (textSegments.length === 0) {
+          return [target.insertText("", Word.InsertLocation.replace)];
+        }
+        const ranges: Word.Range[] = [];
+        let cursor: Word.Range | null = null;
+        let previousBold = false;
+        let previousItalic = false;
+        for (const segment of textSegments) {
+          let inserted: Word.Range;
+          if (!cursor) {
+            inserted = target.insertText(segment.text, Word.InsertLocation.replace);
+          } else {
+            const next = cursor.getRange(Word.RangeLocation.end);
+            inserted = next.insertText(segment.text, Word.InsertLocation.replace);
+          }
+          if (normalizeStyle && isWordApiSupported("1.3")) {
+            inserted.styleBuiltIn = "Normal";
+          }
+          if (applyInlineFormatting) {
+            if (segment.bold) {
+              inserted.font.bold = true;
+            } else if (previousBold) {
+              inserted.font.bold = false;
+            }
+            if (segment.italic) {
+              inserted.font.italic = true;
+            } else if (previousItalic) {
+              inserted.font.italic = false;
+            }
+            inlineRanges.push({ range: inserted, bold: segment.bold, italic: segment.italic });
+            previousBold = segment.bold;
+            previousItalic = segment.italic;
+          }
+          ranges.push(inserted);
+          cursor = inserted;
+        }
+        return ranges;
+      };
+      const applyFormattingToInserted = async (ranges: Word.Range[]): Promise<void> => {
+        for (const range of ranges) {
+          await applyFormattingToRange(range);
+        }
+        let previousBold = false;
+        let previousItalic = false;
+        for (const item of inlineRanges) {
+          if (item.bold) {
+            item.range.font.bold = true;
+          } else if (previousBold && typeof formatting?.bold !== "boolean") {
+            item.range.font.bold = false;
+          }
+          if (item.italic) {
+            item.range.font.italic = true;
+          } else if (previousItalic && typeof formatting?.italic !== "boolean") {
+            item.range.font.italic = false;
+          }
+          previousBold = item.bold;
+          previousItalic = item.italic;
         }
       };
 
@@ -469,17 +560,17 @@ export async function applyProposal(
         return { outcome: "commented", target, tracked: false } satisfies ApplyResult;
       }
 
+      const effectiveSegments = parseInlineMarkdown(effectiveText);
+      const applyInlineFormatting = effectiveSegments.some((segment) => segment.bold || segment.italic);
+
       if (!trackChanges) {
         if (formattingOnly) {
           await applyFormattingToRange(targetRange);
           await context.sync();
           return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
         }
-        const insertedRange = targetRange.insertText(effectiveText, Word.InsertLocation.replace);
-        if (normalizeInsertedStyle && insertedRange && isWordApiSupported("1.3")) {
-          insertedRange.styleBuiltIn = "Normal";
-        }
-        await applyFormattingToRange(insertedRange);
+        const insertedRanges = insertSegments(targetRange, effectiveSegments, normalizeInsertedStyle, applyInlineFormatting);
+        await applyFormattingToInserted(insertedRanges);
         await context.sync();
         return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
       }
@@ -502,11 +593,13 @@ export async function applyProposal(
           await applyFormattingToRange(targetRange);
           await context.sync();
         } else {
-          const insertedRange = targetRange.insertText(effectiveText, Word.InsertLocation.replace);
-          if (normalizeInsertedStyle && insertedRange && isWordApiSupported("1.3")) {
-            insertedRange.styleBuiltIn = "Normal";
-          }
-          await applyFormattingToRange(insertedRange);
+          const insertedRanges = insertSegments(
+            targetRange,
+            effectiveSegments,
+            normalizeInsertedStyle,
+            applyInlineFormatting,
+          );
+          await applyFormattingToInserted(insertedRanges);
           await context.sync();
         }
       } finally {

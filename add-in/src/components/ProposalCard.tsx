@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { applyModeUnavailableReason, type WordCapabilities } from "../office/capabilities";
 import { isInsertionScope } from "../office/appliers";
+import { describeInlineFormatting, stripInlineMarkdown } from "../office/inlineFormat";
 import { matchKey } from "../office/text";
 import { describeFormatting, MODE_HINT_LABELS, TARGET_SCOPE_LABELS } from "../lib/format";
 import type { ApplyMode, ProposalRecord } from "../types";
@@ -73,11 +74,15 @@ export function ProposalCard({
 
   const isInsertion = isInsertionScope(proposal.target_scope);
   const commentMode = applyMode === "comments";
-  const formattingLabels = describeFormatting(proposal.formatting);
+  const displayProposedText = stripInlineMarkdown(effectiveProposedText);
+  const formattingLabels = [
+    ...describeFormatting(proposal.formatting),
+    ...describeInlineFormatting(effectiveProposedText),
+  ];
   const formattingOnly =
     !isInsertion &&
     formattingLabels.length > 0 &&
-    matchKey(proposal.original_excerpt) === matchKey(effectiveProposedText);
+    matchKey(proposal.original_excerpt) === matchKey(displayProposedText);
   const insertionBlockedByCommentMode = isInsertion && commentMode;
   const permanentTableError = proposal.state === "error" && proposal.errorCode === "TABLE_SELECTION";
   const canApply = capabilities.hostDetected;
@@ -195,12 +200,14 @@ export function ProposalCard({
             disabled={actionsDisabled || isApplying}
             onChange={(event) => setDraftText(event.target.value)}
           />
-          <p className="proposal-editor-hint">Accept applies this edited text.</p>
+          <p className="proposal-editor-hint">
+            Accept applies this edited text. Use **bold** and *italic* for inline formatting.
+          </p>
         </div>
       ) : (
         <DiffView
           original={proposal.original_excerpt}
-          proposed={effectiveProposedText}
+          proposed={displayProposedText}
           targetScope={proposal.target_scope}
         />
       )}

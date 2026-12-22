@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { collectNeighbors, locateCursorAnchor, locateParagraphRun } from "./contextBuilder";
+import type { DocumentTable } from "../types";
+import {
+  batchItems,
+  collectNeighbors,
+  locateCursorAnchor,
+  locateParagraphRun,
+  normalizeAuxiliaryBlockText,
+  normalizeTableCellText,
+  selectRelevantTables,
+} from "./contextBuilder";
 
 describe("paragraph anchor matching", () => {
   const body = ["Intro", "The quick brown fox jumps over the lazy dog.", "Methods", "Dup", "Results", "Dup"];
@@ -64,5 +73,47 @@ describe("neighbor collection", () => {
 
   it("handles first and last paragraphs without neighbors", () => {
     expect(collectNeighbors(["Only"], { start: 0, end: 0 })).toEqual({ preceding: [], following: [] });
+  });
+});
+
+describe("table context helpers", () => {
+  const tables: DocumentTable[] = [
+    {
+      id: "table-1",
+      rows: [
+        ["1. = Household Resident", "Respondents By Sex"],
+        ["Yes", "200"],
+      ],
+      truncated: false,
+    },
+    {
+      id: "table-2",
+      rows: [["Method", "Description"], ["Survey", "Questionnaire"]],
+      truncated: false,
+    },
+  ];
+
+  it("normalizes cell text to a single line and trims it", () => {
+    expect(normalizeTableCellText("  Household\r\nResident \u00a0 200  ")).toBe("Household Resident 200");
+    expect(normalizeTableCellText("")).toBe("");
+  });
+
+  it("keeps table structure when the selection, cursor, or neighbors hit a cell", () => {
+    expect(selectRelevantTables(tables, "Household Resident", "", [], [])).toEqual([tables[0]]);
+    expect(selectRelevantTables(tables, "", "", ["Table 2 follows."], ["Survey"])).toEqual([tables[1]]);
+    expect(selectRelevantTables(tables, "Unrelated paragraph", "", [], [])).toEqual([]);
+    expect(selectRelevantTables(tables, "", "", [], [])).toEqual([]);
+  });
+
+  it("normalizes auxiliary header/footer/footnote/comment text to a compact block", () => {
+    expect(normalizeAuxiliaryBlockText("  Running\r\nHeader \u00a0 2026  ")).toBe("Running Header 2026");
+    expect(normalizeAuxiliaryBlockText("   ")).toBe("");
+  });
+
+  it("splits large paragraph/cell lists into fixed-size batches", () => {
+    expect(batchItems([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
+    expect(batchItems([], 2)).toEqual([]);
+    expect(batchItems([1, 2], 0)).toEqual([]);
+    expect(batchItems(["a"], 10)).toEqual([["a"]]);
   });
 });

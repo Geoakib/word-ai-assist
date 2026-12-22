@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import html
+import importlib
 import re
 from collections import Counter
 from dataclasses import dataclass
 
-from .models import ContextPayload, DocumentChunk
+from .models import AuxiliaryBlock, ContextPayload, DocumentChunk, DocumentTable
 
 _TRUNCATION_MARKER = "\n…[truncated]…"
 _TOKEN_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*", re.UNICODE)
@@ -99,11 +100,53 @@ def _is_wide_char(char: str) -> bool:
     )
 
 
-def estimate_tokens(text: str) -> int:
-    """Conservative mixed-script estimate: wide/CJK chars ~1 token, other chars ~4/token."""
+def estimate_tokens(text: str, tokenizer_encoding: str = "", model: str = "") -> int:
+    """Use optional tiktoken when configured; otherwise conservative mixed-script estimate."""
+    encoder, _ = _resolve_tokenizer(tokenizer_encoding, model)
+    if encoder is not None:
+        try:
+            if not text:
+                return 0
+            return len(encoder.encode(text, disallowed_special=()))
+        except Exception:
+            pass
     wide = sum(1 for char in text if _is_wide_char(char))
     narrow = len(text) - wide
     return wide + (narrow + 3) // 4
+
+
+_TOKENIZER_CACHE: dict[str, object | None] = {}
+
+
+def _resolve_tokenizer(tokenizer_encoding: str, model: str) -> tuple[object | None, str]:
+    requested = (tokenizer_encoding or "").strip()
+    if not requested or requested.lower() in {"0", "off", "none", "heuristic", "disabled"}:
+        return None, "heuristic"
+    key = f"{requested.lower()}|{model if requested.lower() == 'auto' else ''}"
+    if key in _TOKENIZER_CACHE:
+        encoder = _TOKENIZER_CACHE[key]
+    else:
+        encoder = None
+        try:
+            tiktoken = importlib.import_module("tiktoken")
+        except Exception:
+            tiktoken = None
+        if tiktoken is not None:
+            try:
+                if requested.lower() == "auto":
+                    try:
+                        encoder = tiktoken.encoding_for_model(model)
+                    except Exception:
+                        encoder = tiktoken.get_encoding("o200k_base")
+                else:
+                    encoder = tiktoken.get_encoding(requested)
+            except Exception:
+                encoder = None
+        _TOKENIZER_CACHE[key] = encoder
+    if encoder is None:
+        return None, "heuristic"
+    name = str(getattr(encoder, "name", requested))
+    return encoder, f"tiktoken:{name}"
 
 
 def _metadata_line(context: ContextPayload, title: str) -> str:
@@ -126,15 +169,207 @@ def _render_paragraph_section(tag: str, paragraphs: list[str]) -> str:
     return f"<{tag}>\n{inner}\n</{tag}>"
 
 
+def _normalize_table_cell(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
+
+
+def _render_table(table: DocumentTable) -> str:
+    rows = [row for row in table.rows if row]
+    width = max((len(row) for row in rows), default=0)
+    if width == 0:
+        return ""
+
+    def render_cell(raw: str) -> str:
+        return _escape(_normalize_table_cell(raw)).replace("|", "\\|")
+
+    lines = [
+        "| " + " | ".join(f"Col {i + 1}" for i in range(width)) + " |",
+        "| " + " | ".join("---" for _ in range(width)) + " |",
+    ]
+    for row in rows:
+        cells = [render_cell(cell) for cell in row]
+        cells.extend("" for _ in range(width - len(cells)))
+        lines.append("| " + " | ".join(cells) + " |")
+
+    attrs = (
+        f'id="{_escape_attr(table.id)}" rows="{len(rows)}" columns="{width}" '
+        f'truncated="{str(table.truncated).lower()}"'
+    )
+    return "\n".join([f"<table {attrs}>", *lines, "</table>"])
+
+
+def _table_text(table: DocumentTable) -> str:
+    return " ".join(cell for row in table.rows for cell in row if cell.strip())
+
+
+def _score_table(
+    table: DocumentTable,
+    context: ContextPayload,
+    query_terms: list[str],
+) -> float:
+    lowered = _table_text(table).lower()
+    token_counts = Counter(_terms(lowered))
+    score = 0.0
+    for term in set(query_terms):
+        if term in token_counts:
+            score += 1.0 + min(token_counts[term], 3) * 0.1
+        elif term in lowered:
+            score += 0.35
+
+    normalized_table = _normalize(_table_text(table))
+    if context.selection and len(context.selection.strip()) >= 12:
+        selection_key = _normalize(context.selection[:4_000])
+        if selection_key and selection_key in normalized_table:
+            score += 6.0
+    if context.cursor_paragraph and len(context.cursor_paragraph.strip()) >= 12:
+        cursor_key = _normalize(context.cursor_paragraph[:4_000])
+        if cursor_key and cursor_key in normalized_table:
+            score += 3.0
+    return score
+
+
+def _fit_tables_section(
+    tables: list[DocumentTable],
+    context: ContextPayload,
+    query_terms: list[str],
+    budget: int,
+) -> tuple[str, int, bool]:
+    """Render tables as Markdown grids within budget; returns (section, used, truncated)."""
+    usable_tables = [table for table in tables if table.rows]
+    if not usable_tables or budget <= 0:
+        return "", 0, bool(usable_tables)
+
+    wrapper_reserve = 160
+    remaining = max(0, budget - wrapper_reserve)
+    scores = [_score_table(table, context, query_terms) for table in usable_tables]
+    order = sorted(range(len(usable_tables)), key=lambda index: (-scores[index], index))
+    rendered: dict[int, str] = {}
+
+    def assemble(selected: dict[int, str], truncated: bool) -> str:
+        if selected:
+            wrapper = (
+                f'<document_tables selected="{len(selected)}" total="{len(usable_tables)}" '
+                f'truncated="{str(truncated).lower()}">'
+            )
+            return "\n".join([wrapper, *(selected[i] for i in sorted(selected)), "</document_tables>"])
+        return f'<document_tables selected="0" total="{len(usable_tables)}" truncated="true" />'
+
+    for index in order:
+        candidate = _render_table(usable_tables[index])
+        if not candidate:
+            continue
+        cost = len(candidate) + 1
+        if cost <= remaining:
+            rendered[index] = candidate
+            remaining -= cost
+
+    truncated = len(rendered) < len(usable_tables) or any(table.truncated for table in usable_tables)
+    section = assemble(rendered, truncated)
+    if len(section) > budget:
+        # Drop lowest-scoring tables until the section fits.
+        while rendered:
+            drop_index = min(rendered, key=lambda index: (scores[index], index))
+            del rendered[drop_index]
+            truncated = True
+            section = assemble(rendered, truncated)
+            if len(section) <= budget:
+                break
+    if len(section) > budget:
+        return "", 0, bool(usable_tables)
+    return section, len(rendered), truncated
+
+
+def _render_auxiliary_block(block: AuxiliaryBlock) -> str:
+    return (
+        f'<auxiliary_block kind="{block.kind}" label="{_escape_attr(block.label)}" '
+        f'truncated="{str(block.truncated).lower()}">{_escape(block.text)}</auxiliary_block>'
+    )
+
+
+def _score_auxiliary_block(
+    block: AuxiliaryBlock,
+    context: ContextPayload,
+    query_terms: list[str],
+) -> float:
+    lowered = block.text.lower()
+    token_counts = Counter(_terms(block.text))
+    score = 0.0
+    for term in set(query_terms):
+        if term in token_counts:
+            score += 1.0 + min(token_counts[term], 3) * 0.1
+        elif term in lowered:
+            score += 0.35
+    normalized_block = _normalize(block.text)
+    if normalized_block and context.selection:
+        selection_key = _normalize(context.selection[:4_000])
+        if selection_key and selection_key in normalized_block:
+            score += 3.0
+    if normalized_block and context.cursor_paragraph:
+        cursor_key = _normalize(context.cursor_paragraph[:4_000])
+        if cursor_key and cursor_key in normalized_block:
+            score += 1.5
+    return score
+
+
+def _fit_auxiliary_section(
+    blocks: list[AuxiliaryBlock],
+    context: ContextPayload,
+    query_terms: list[str],
+    budget: int,
+) -> tuple[str, int, bool]:
+    usable = [block for block in blocks if block.text.strip()]
+    if not usable or budget <= 0:
+        return "", 0, bool(usable)
+
+    wrapper_reserve = 160
+    remaining = max(0, budget - wrapper_reserve)
+    scores = [_score_auxiliary_block(block, context, query_terms) for block in usable]
+    order = sorted(range(len(usable)), key=lambda index: (-scores[index], index))
+    rendered: dict[int, str] = {}
+
+    def assemble(selected: dict[int, str], truncated: bool) -> str:
+        if selected:
+            wrapper = (
+                f'<document_auxiliary selected="{len(selected)}" total="{len(usable)}" '
+                f'truncated="{str(truncated).lower()}">'
+            )
+            return "\n".join([wrapper, *(selected[i] for i in sorted(selected)), "</document_auxiliary>"])
+        return f'<document_auxiliary selected="0" total="{len(usable)}" truncated="true" />'
+
+    for index in order:
+        candidate = _render_auxiliary_block(usable[index])
+        cost = len(candidate) + 1
+        if cost <= remaining:
+            rendered[index] = candidate
+            remaining -= cost
+
+    truncated = len(rendered) < len(usable) or any(block.truncated for block in usable)
+    section = assemble(rendered, truncated)
+    while len(section) > budget and rendered:
+        drop_index = min(rendered, key=lambda index: (scores[index], index))
+        del rendered[drop_index]
+        truncated = True
+        section = assemble(rendered, truncated)
+    if len(section) > budget:
+        return "", 0, bool(usable)
+    return section, len(rendered), truncated
+
+
 def _document_title(context: ContextPayload) -> str:
     title = context.document_title.strip()
     return title or "Untitled document"
 
 
-def _prepare_context_once(context: ContextPayload, query: str, max_chars: int) -> PreparedContext:
+def _prepare_context_once(
+    context: ContextPayload,
+    query: str,
+    max_chars: int,
+    tokenizer_encoding: str = "",
+    model: str = "",
+) -> PreparedContext:
     if context.scope == "full_document":
-        return _prepare_full_document(context, _terms(query), max_chars)
-    return _prepare_targeted_context(context, max_chars)
+        return _prepare_full_document(context, _terms(query), max_chars, tokenizer_encoding, model)
+    return _prepare_targeted_context(context, _terms(query), max_chars, tokenizer_encoding, model)
 
 
 def prepare_context(
@@ -142,8 +377,10 @@ def prepare_context(
     query: str,
     max_chars: int,
     max_tokens: int = 0,
+    tokenizer_encoding: str = "",
+    model: str = "",
 ) -> PreparedContext:
-    prepared = _prepare_context_once(context, query, max_chars)
+    prepared = _prepare_context_once(context, query, max_chars, tokenizer_encoding, model)
     if max_tokens <= 0:
         return prepared
 
@@ -160,7 +397,7 @@ def prepare_context(
         if new_chars == effective_chars:
             break
         effective_chars = new_chars
-        prepared = _prepare_context_once(context, query, effective_chars)
+        prepared = _prepare_context_once(context, query, effective_chars, tokenizer_encoding, model)
 
     meta = dict(prepared.meta)
     meta["max_context_chars"] = max_chars
@@ -172,7 +409,13 @@ def prepare_context(
     return PreparedContext(text=prepared.text, meta=meta)
 
 
-def _prepare_targeted_context(context: ContextPayload, max_chars: int) -> PreparedContext:
+def _prepare_targeted_context(
+    context: ContextPayload,
+    query_terms: list[str],
+    max_chars: int,
+    tokenizer_encoding: str = "",
+    model: str = "",
+) -> PreparedContext:
     title = _document_title(context)
     header = f'<document_context scope="{context.scope}">\n{_metadata_line(context, title)}'
     footer = "</document_context>"
@@ -235,6 +478,13 @@ def _prepare_targeted_context(context: ContextPayload, max_chars: int) -> Prepar
             else:
                 neighbors_truncated = True
 
+    table_section = ""
+    tables_used = 0
+    tables_truncated = False
+    auxiliary_section = ""
+    auxiliary_used = 0
+    auxiliary_truncated = False
+
     def assemble() -> str:
         lines: list[str] = [header]
         if target_kind == "none":
@@ -244,10 +494,38 @@ def _prepare_targeted_context(context: ContextPayload, max_chars: int) -> Prepar
         if surrounding:
             lines.append(_render_paragraph_section("preceding_paragraphs", pre_included))
             lines.append(_render_paragraph_section("following_paragraphs", fol_included))
+        if table_section:
+            lines.append(table_section)
+        if auxiliary_section:
+            lines.append(auxiliary_section)
         lines.append(footer)
         return "\n".join(lines)
 
     rendered = assemble()
+    if context.tables or context.auxiliary_blocks:
+        remaining_budget = max(0, max_chars - len(rendered) - 1)
+        if context.auxiliary_blocks:
+            auxiliary_budget = (
+                min(3_000, remaining_budget // 3) if context.tables else remaining_budget
+            )
+            if auxiliary_budget > 0:
+                auxiliary_section, auxiliary_used, auxiliary_truncated = _fit_auxiliary_section(
+                    context.auxiliary_blocks,
+                    context,
+                    query_terms,
+                    auxiliary_budget,
+                )
+                rendered = assemble()
+        if context.tables:
+            remaining_budget = max(0, max_chars - len(rendered) - 1)
+            if remaining_budget > 0:
+                table_section, tables_used, tables_truncated = _fit_tables_section(
+                    context.tables,
+                    context,
+                    query_terms,
+                    remaining_budget,
+                )
+                rendered = assemble()
 
     # Defensive guard for unusually small budgets: trim the target, then neighbors.
     if len(rendered) > max_chars and target_kind != "none":
@@ -262,18 +540,35 @@ def _prepare_targeted_context(context: ContextPayload, max_chars: int) -> Prepar
             pre_included.pop(0)
         neighbors_truncated = True
         rendered = assemble()
+    if len(rendered) > max_chars and table_section:
+        table_section = ""
+        tables_used = 0
+        tables_truncated = bool(context.tables)
+        rendered = assemble()
+    if len(rendered) > max_chars and auxiliary_section:
+        auxiliary_section = ""
+        auxiliary_used = 0
+        auxiliary_truncated = bool(context.auxiliary_blocks)
+        rendered = assemble()
     if len(rendered) > max_chars:
         escaped_target = ""
         target_truncated = bool(target_text)
         rendered = assemble()
 
-    truncated = bool(context.truncated or target_truncated or neighbors_truncated)
+    truncated = bool(
+        context.truncated
+        or target_truncated
+        or neighbors_truncated
+        or tables_truncated
+        or auxiliary_truncated
+    )
     meta: dict[str, object] = {
         "scope": context.scope,
         "fallback": context.context_fallback,
         "target_kind": target_kind,
         "included_chars": len(rendered),
-        "estimated_tokens": estimate_tokens(rendered),
+        "estimated_tokens": estimate_tokens(rendered, tokenizer_encoding, model),
+        "tokenizer": _resolve_tokenizer(tokenizer_encoding, model)[1],
         "max_context_chars": max_chars,
         "truncated": truncated,
         "selection_chars": len(target_text),
@@ -283,6 +578,10 @@ def _prepare_targeted_context(context: ContextPayload, max_chars: int) -> Prepar
         "chunks_used": 0,
         "outline_entries": len(context.outline),
         "surrounding_paragraphs_used": len(pre_included) + len(fol_included),
+        "tables_total": len(context.tables),
+        "tables_used": tables_used,
+        "auxiliary_blocks_total": len(context.auxiliary_blocks),
+        "auxiliary_blocks_used": auxiliary_used,
     }
     return PreparedContext(text=rendered, meta=meta)
 
@@ -322,7 +621,13 @@ def _score_chunk(
     return score
 
 
-def _prepare_full_document(context: ContextPayload, query_terms: list[str], max_chars: int) -> PreparedContext:
+def _prepare_full_document(
+    context: ContextPayload,
+    query_terms: list[str],
+    max_chars: int,
+    tokenizer_encoding: str = "",
+    model: str = "",
+) -> PreparedContext:
     title = _document_title(context)
     header = f'<document_context scope="full_document">\n{_metadata_line(context, title)}'
     footer = "</document_context>"
@@ -374,9 +679,53 @@ def _prepare_full_document(context: ContextPayload, query_terms: list[str], max_
         if outline_lines
         else "<document_outline />"
     )
-    prefix_without_chunks = "\n".join([header, *optional_lines, outline_section])
-    # Reserve enough for the wrapper and a generous digit count.
+
     chunk_wrapper_reserve = 192
+    base_prefix_without_tables = "\n".join([header, *optional_lines, outline_section])
+    available_for_reference = max(
+        0, max_chars - len(base_prefix_without_tables) - len(footer) - 2 - chunk_wrapper_reserve
+    )
+    auxiliary_section = ""
+    auxiliary_used = 0
+    auxiliary_truncated = False
+    if context.auxiliary_blocks:
+        auxiliary_budget = (
+            min(4_000, max(0, available_for_reference // 4))
+            if context.tables
+            else min(4_000, available_for_reference)
+        )
+        if auxiliary_budget > 0:
+            auxiliary_section, auxiliary_used, auxiliary_truncated = _fit_auxiliary_section(
+                context.auxiliary_blocks,
+                context,
+                query_terms,
+                auxiliary_budget,
+            )
+            if auxiliary_section:
+                available_for_reference = max(0, available_for_reference - len(auxiliary_section) - 1)
+    truncated = truncated or auxiliary_truncated
+
+    table_budget = min(8_000, available_for_reference)
+    tables_section = ""
+    tables_used = 0
+    tables_truncated = False
+    if context.tables and table_budget > 160:
+        tables_section, tables_used, tables_truncated = _fit_tables_section(
+            context.tables,
+            context,
+            query_terms,
+            table_budget,
+        )
+    truncated = truncated or tables_truncated
+
+    prefix_lines = [header, *optional_lines]
+    if auxiliary_section:
+        prefix_lines.append(auxiliary_section)
+    if tables_section:
+        prefix_lines.append(tables_section)
+    prefix_lines.append(outline_section)
+    prefix_without_chunks = "\n".join(prefix_lines)
+    # Reserve enough for the wrapper and a generous digit count.
     chunks_budget = max(0, max_chars - len(prefix_without_chunks) - len(footer) - 2 - chunk_wrapper_reserve)
 
     scores = [0.0] * len(chunks)
@@ -443,7 +792,8 @@ def _prepare_full_document(context: ContextPayload, query_terms: list[str], max_
         "fallback": context.context_fallback,
         "target_kind": "document",
         "included_chars": len(rendered),
-        "estimated_tokens": estimate_tokens(rendered),
+        "estimated_tokens": estimate_tokens(rendered, tokenizer_encoding, model),
+        "tokenizer": _resolve_tokenizer(tokenizer_encoding, model)[1],
         "max_context_chars": max_chars,
         "truncated": truncated,
         "selection_chars": len(context.selection),
@@ -454,5 +804,9 @@ def _prepare_full_document(context: ContextPayload, query_terms: list[str], max_
         "outline_entries": len(outline_lines),
         "outline_truncated": outline_truncated,
         "surrounding_paragraphs_used": 0,
+        "tables_total": len(context.tables),
+        "tables_used": tables_used,
+        "auxiliary_blocks_total": len(context.auxiliary_blocks),
+        "auxiliary_blocks_used": auxiliary_used,
     }
     return PreparedContext(text=rendered, meta=meta)

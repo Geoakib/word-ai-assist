@@ -1,9 +1,11 @@
 import type {
+  AuxiliaryBlock,
   BuiltContext,
   ContextFallback,
   ContextPayload,
   ContextSnapshot,
   ContextStats,
+  DocumentTable,
   OutlineEntry,
   ScopeMode,
 } from "../types";
@@ -20,6 +22,68 @@ import {
 export const SURROUNDING_PARAGRAPH_LIMIT = 3;
 export const SURROUNDING_SIDE_CHAR_LIMIT = 5_000;
 export const SURROUNDING_PARAGRAPH_CHAR_LIMIT = 4_000;
+export const MAX_CONTEXT_TABLES = 40;
+export const MAX_TABLE_ROWS = 120;
+export const MAX_TABLE_COLUMNS = 30;
+export const MAX_TABLE_CELL_CHARS = 1_500;
+export const MAX_AUXILIARY_BLOCKS = 60;
+export const MAX_AUXILIARY_BLOCK_CHARS = 4_000;
+export const MAX_HEADER_FOOTER_BLOCKS = 12;
+export const MAX_SECTIONS_FOR_AUXILIARY = 8;
+export const MAX_NOTES_FOR_AUXILIARY = 40;
+export const MAX_COMMENTS_FOR_AUXILIARY = 40;
+export const BODY_PARAGRAPH_BATCH_SIZE = 250;
+export const TABLE_CELL_VALUE_BATCH_SIZE = 400;
+
+export function batchItems<T>(items: T[], size: number): T[][] {
+  if (size <= 0 || items.length === 0) {
+    return [];
+  }
+  const batches: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    batches.push(items.slice(start, start + size));
+  }
+  return batches;
+}
+
+export function normalizeTableCellText(value: string): string {
+  return cleanParagraphText(value).replace(/\s+/g, " ").trim();
+}
+
+export function normalizeAuxiliaryBlockText(value: string): string {
+  return cleanParagraphText(value).replace(/\s+/g, " ").trim();
+}
+
+export function selectRelevantTables(
+  tables: DocumentTable[],
+  selection: string,
+  cursorParagraph: string,
+  preceding: string[],
+  following: string[],
+): DocumentTable[] {
+  const keys = [selection, cursorParagraph, ...preceding, ...following]
+    .map((text) => looseKey(text))
+    .filter((key) => key.length > 0);
+  if (keys.length === 0) {
+    return [];
+  }
+  return tables.filter((table) =>
+    table.rows.some((row) =>
+      row.some((cell) => {
+        const normalized = looseKey(cell);
+        if (!normalized) {
+          return false;
+        }
+        return keys.some(
+          (key) =>
+            key === normalized ||
+            (normalized.length >= 4 && key.includes(normalized)) ||
+            (key.length >= 4 && normalized.includes(key)),
+        );
+      }),
+    ),
+  );
+}
 
 export interface ParagraphRun {
   start: number;
@@ -163,6 +227,8 @@ function emptyPayload(scope: ScopeMode, documentTitle: string): ContextPayload {
     total_chars: 0,
     outline: [],
     chunks: [],
+    tables: [],
+    auxiliary_blocks: [],
     truncated: false,
   };
 }
@@ -275,10 +341,206 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
     let bodyParagraphs: Word.ParagraphCollection | null = null;
     if (needsBodyParagraphs) {
       bodyParagraphs = document.body.paragraphs;
-      bodyParagraphs.load("text,style");
+      // Load only paragraph references first; scalar properties are loaded in batches
+      // below so very large documents do not transfer all paragraph payloads at once.
+      bodyParagraphs.load(canUseParagraphApi ? "items" : "text,style");
     }
 
     await context.sync();
+
+    const loadDocumentTables = async (): Promise<DocumentTable[]> => {
+      if (!canUseParagraphApi) {
+        return [];
+      }
+      try {
+        const tableCollection = document.body.tables;
+        tableCollection.load("items");
+        await context.sync();
+        const tableItems = tableCollection.items.slice(0, MAX_CONTEXT_TABLES);
+        if (tableItems.length === 0) {
+          return [];
+        }
+        for (const table of tableItems) {
+          table.rows.load("items");
+        }
+        await context.sync();
+
+        const limitedRows = tableItems.map((table) => table.rows.items.slice(0, MAX_TABLE_ROWS));
+        for (const rows of limitedRows) {
+          for (const row of rows) {
+            row.cells.load("items");
+          }
+        }
+        await context.sync();
+
+        const limitedCells = limitedRows.map((rows) =>
+          rows.map((row) => row.cells.items.slice(0, MAX_TABLE_COLUMNS)),
+        );
+        const cellsToLoad = limitedCells.flatMap((rows) => rows.flatMap((cells) => cells));
+        for (const batch of batchItems(cellsToLoad, TABLE_CELL_VALUE_BATCH_SIZE)) {
+          for (const cell of batch) {
+            cell.load("value");
+          }
+          await context.sync();
+        }
+
+        const tables: DocumentTable[] = [];
+        let hitTableCap = tableCollection.items.length > MAX_CONTEXT_TABLES;
+        tableItems.forEach((table, tableIndex) => {
+          let truncated = hitTableCap;
+          if (table.rows.items.length > MAX_TABLE_ROWS) {
+            truncated = true;
+          }
+          const rows: string[][] = [];
+          const sourceRows = limitedRows[tableIndex] ?? [];
+          sourceRows.forEach((row, rowIndex) => {
+            if (row.cells.items.length > MAX_TABLE_COLUMNS) {
+              truncated = true;
+            }
+            const cells = limitedCells[tableIndex]?.[rowIndex] ?? [];
+            rows.push(
+              cells.map((cell) => {
+                const normalized = normalizeTableCellText(cell.value ?? "");
+                if (normalized.length > MAX_TABLE_CELL_CHARS) {
+                  truncated = true;
+                  return truncateText(normalized, MAX_TABLE_CELL_CHARS);
+                }
+                return normalized;
+              }),
+            );
+          });
+          if (rows.some((row) => row.some((cell) => cell.length > 0))) {
+            tables.push({
+              id: `table-${tableIndex + 1}`,
+              rows,
+              truncated,
+            });
+          }
+        });
+        if (tables.length > 0 && hitTableCap) {
+          const last = tables[tables.length - 1];
+          if (last) {
+            last.truncated = true;
+          }
+        }
+        return tables;
+      } catch {
+        return [];
+      }
+    };
+
+    const loadAuxiliaryBlocks = async (): Promise<AuxiliaryBlock[]> => {
+      if (scope !== "full_document" && scope !== "surrounding") {
+        return [];
+      }
+      const blocks: AuxiliaryBlock[] = [];
+      const pushBlock = (kind: AuxiliaryBlock["kind"], label: string, raw: string): void => {
+        if (blocks.length >= MAX_AUXILIARY_BLOCKS) {
+          return;
+        }
+        const text = normalizeAuxiliaryBlockText(raw);
+        if (!text) {
+          return;
+        }
+        const truncated = text.length > MAX_AUXILIARY_BLOCK_CHARS;
+        blocks.push({
+          kind,
+          label,
+          text: truncated ? truncateText(text, MAX_AUXILIARY_BLOCK_CHARS) : text,
+          truncated,
+        });
+      };
+
+      try {
+        const sectionsCollection = document.sections;
+        sectionsCollection.load("items");
+        await context.sync();
+        const sectionItems = sectionsCollection.items.slice(0, MAX_SECTIONS_FOR_AUXILIARY);
+        const headerFooterBodies: Array<{ body: Word.Body; kind: "header" | "footer"; label: string }> = [];
+        sectionItems.forEach((section, sectionIndex) => {
+          const variants = [
+            { type: "Primary" as const, label: "primary" },
+            { type: "FirstPage" as const, label: "first-page" },
+            { type: "EvenPages" as const, label: "even-page" },
+          ];
+          for (const variant of variants) {
+            headerFooterBodies.push({
+              body: section.getHeader(variant.type),
+              kind: "header",
+              label: `Section ${sectionIndex + 1} ${variant.label} header`,
+            });
+            headerFooterBodies.push({
+              body: section.getFooter(variant.type),
+              kind: "footer",
+              label: `Section ${sectionIndex + 1} ${variant.label} footer`,
+            });
+          }
+        });
+        for (const item of headerFooterBodies) {
+          item.body.load("text");
+        }
+        await context.sync();
+        for (const item of headerFooterBodies) {
+          if (blocks.length >= MAX_HEADER_FOOTER_BLOCKS) {
+            break;
+          }
+          pushBlock(item.kind, item.label, item.body.text ?? "");
+        }
+      } catch {
+        // Header/footer traversal is best-effort; older hosts or unusual documents may reject it.
+      }
+
+      if (isWordApiSupported("1.5")) {
+        try {
+          const footnotes = document.body.footnotes;
+          footnotes.load("items");
+          await context.sync();
+          const noteItems = footnotes.items.slice(0, MAX_NOTES_FOR_AUXILIARY);
+          for (const note of noteItems) {
+            note.body.load("text");
+          }
+          await context.sync();
+          noteItems.forEach((note, index) => pushBlock("footnote", `Footnote ${index + 1}`, note.body.text ?? ""));
+        } catch {
+          // Footnote support requires WordApi 1.5; skip if unavailable.
+        }
+        try {
+          const endnotes = document.body.endnotes;
+          endnotes.load("items");
+          await context.sync();
+          const noteItems = endnotes.items.slice(0, MAX_NOTES_FOR_AUXILIARY);
+          for (const note of noteItems) {
+            note.body.load("text");
+          }
+          await context.sync();
+          noteItems.forEach((note, index) => pushBlock("endnote", `Endnote ${index + 1}`, note.body.text ?? ""));
+        } catch {
+          // Endnote support requires WordApi 1.5; skip if unavailable.
+        }
+      }
+
+      if (isWordApiSupported("1.4")) {
+        try {
+          const comments = document.body.getComments();
+          comments.load("items");
+          await context.sync();
+          const commentItems = comments.items.slice(0, MAX_COMMENTS_FOR_AUXILIARY);
+          for (const comment of commentItems) {
+            comment.load("content,authorName,resolved");
+          }
+          await context.sync();
+          commentItems.forEach((comment, index) => {
+            const author = (comment.authorName ?? "").trim() || "Unknown author";
+            const status = comment.resolved ? " (resolved)" : "";
+            pushBlock("comment", `Comment ${index + 1} by ${author}${status}`, comment.content ?? "");
+          });
+        } catch {
+          // Comments require WordApi 1.4; skip if unavailable.
+        }
+      }
+
+      return blocks;
+    };
 
     if (canUseParagraphApi) {
       title = (document.properties.title ?? "").trim();
@@ -293,10 +555,35 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       selectionParagraphTexts.find((text) => text.trim().length > 0) ??
       selectionParagraphTexts[0] ??
       "";
-    const allTexts = bodyParagraphs
-      ? bodyParagraphs.items.map((paragraph) => cleanParagraphText(paragraph.text))
-      : [];
-    const allStyles = bodyParagraphs ? bodyParagraphs.items.map((paragraph) => paragraph.style ?? "") : [];
+
+    const paragraphItems: Word.Paragraph[] = bodyParagraphs ? bodyParagraphs.items : [];
+    const rawTexts: string[] = [];
+    const tableParagraphFlags: boolean[] = [];
+    const allStyles: string[] = [];
+    const allBuiltInStyles: string[] = [];
+    if (bodyParagraphs && canUseParagraphApi) {
+      for (const batch of batchItems(paragraphItems, BODY_PARAGRAPH_BATCH_SIZE)) {
+        for (const paragraph of batch) {
+          paragraph.load("text,style,styleBuiltIn,tableNestingLevel");
+        }
+        await context.sync();
+        for (const paragraph of batch) {
+          const isTableParagraph = Number(paragraph.tableNestingLevel ?? 0) > 0;
+          rawTexts.push(cleanParagraphText(paragraph.text));
+          tableParagraphFlags.push(isTableParagraph);
+          allStyles.push(isTableParagraph ? "" : (paragraph.style ?? ""));
+          allBuiltInStyles.push(isTableParagraph ? "" : (paragraph.styleBuiltIn ?? ""));
+        }
+      }
+    } else if (bodyParagraphs) {
+      for (const paragraph of paragraphItems) {
+        rawTexts.push(cleanParagraphText(paragraph.text));
+        tableParagraphFlags.push(false);
+        allStyles.push(paragraph.style ?? "");
+        allBuiltInStyles.push("");
+      }
+    }
+    const allTexts = rawTexts.map((text, index) => (tableParagraphFlags[index] ? "" : text));
     const warnings: string[] = [];
 
     if (scope === "selection") {
@@ -354,10 +641,14 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       }
 
       const documentTitle = deriveTitle(title, effective ? [effective] : [], []);
+      const relevantTables = canUseParagraphApi
+        ? selectRelevantTables(await loadDocumentTables(), effective, cursorParagraph, preceding, following)
+        : [];
+      const auxiliaryBlocks = await loadAuxiliaryBlocks();
       const totalParagraphs = allTexts.length > 0 ? allTexts.length : effective ? preceding.length + 1 + following.length : 0;
       const totalChars =
-        allTexts.length > 0
-          ? allTexts.reduce((sum, text) => sum + text.length, 0)
+        rawTexts.length > 0
+          ? rawTexts.reduce((sum, text) => sum + text.length, 0)
           : effective.length + preceding.reduce((sum, text) => sum + text.length, 0) + following.reduce((sum, text) => sum + text.length, 0);
       const payload: ContextPayload = {
         ...emptyPayload(scope, documentTitle),
@@ -369,6 +660,8 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
         following_paragraphs: following,
         total_paragraphs: totalParagraphs,
         total_chars: totalChars,
+        tables: relevantTables,
+        auxiliary_blocks: auxiliaryBlocks,
       };
       if (!hasSelection && effective) {
         warnings.push("No text selected — using the paragraph at the cursor with its neighbors.");
@@ -385,7 +678,9 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
     }
 
     // Full document
-    const outline = buildOutline(allTexts, allStyles);
+    const tables = await loadDocumentTables();
+    const auxiliaryBlocks = await loadAuxiliaryBlocks();
+    const outline = buildOutline(allTexts, allStyles, allBuiltInStyles);
     const chunks = buildChunks(allTexts);
     const documentTitle = deriveTitle(title, allTexts, outline);
     const fallback: ContextFallback = hasSelection ? "none" : "full_document";
@@ -396,9 +691,11 @@ export async function extractContext(scope: ScopeMode): Promise<BuiltContext> {
       context_fallback: fallback,
       cursor_paragraph: cursorParagraph,
       total_paragraphs: allTexts.length,
-      total_chars: allTexts.reduce((sum, text) => sum + text.length, 0),
+      total_chars: rawTexts.reduce((sum, text) => sum + text.length, 0),
       outline,
       chunks,
+      tables,
+      auxiliary_blocks: auxiliaryBlocks,
     };
     if (chunks.length === 0 && !hasSelection && !cursorParagraph) {
       warnings.push("The document appears to be empty.");

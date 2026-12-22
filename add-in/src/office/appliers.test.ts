@@ -76,6 +76,27 @@ describe("comment drafting", () => {
     expect(hasFormatting({})).toBe(false);
     expect(hasFormatting({ bold: true })).toBe(true);
   });
+
+  it("strips inline Markdown markers from comment text and summarizes them", () => {
+    const text = buildCommentText({
+      ...proposal,
+      original_excerpt: "The old sentence.",
+      proposed_text: "The **new** *sentence*.",
+    });
+    expect(text).toContain("Suggested rewrite:\nThe new sentence.");
+    expect(text).not.toContain("**");
+    expect(text).toContain("Suggested inline formatting: bold, italic");
+  });
+
+  it("describes inline-only formatting without repeating unchanged text", () => {
+    const text = buildCommentText({
+      ...proposal,
+      original_excerpt: "Keep this sentence.",
+      proposed_text: "**Keep** this sentence.",
+    });
+    expect(text).toContain("Suggested inline formatting: bold");
+    expect(text).not.toContain("Suggested rewrite:");
+  });
 });
 
 describe("apply safety guards", () => {

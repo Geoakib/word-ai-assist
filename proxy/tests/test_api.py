@@ -72,6 +72,14 @@ def test_health_reports_configuration_without_leaking_key() -> None:
     assert "api_key" not in {key for key in body if key != "api_key_configured"}
 
 
+def test_health_reports_tokenizer_encoding() -> None:
+    settings = make_settings(TOKENIZER_ENCODING="cl100k_base")
+    with run_app(settings, lambda request: httpx.Response(500)) as client:
+        response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["tokenizer_encoding"] == "cl100k_base"
+
+
 def test_edit_streams_validated_proposal_with_openai_compatible_contract() -> None:
     captured: dict[str, Any] = {}
     prose = "Here is a tighter version."

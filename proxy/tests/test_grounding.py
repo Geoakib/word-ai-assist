@@ -13,6 +13,68 @@ def _envelope(**overrides):
     return ProposalEnvelope.model_validate(sample_envelope(**overrides))
 
 
+def test_table_cell_excerpts_ground_against_document_tables() -> None:
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[],
+        tables=[
+            {
+                "id": "table-1",
+                "rows": [["Household Resident", "200"], ["Non-resident", "176"]],
+                "truncated": False,
+            }
+        ],
+    )
+    envelope = _envelope(
+        proposals=[
+            {
+                "target_scope": "paragraph",
+                "original_excerpt": "Household Resident",
+                "proposed_text": "Household residents",
+                "rationale": "Consistent capitalization.",
+                "mode_hint": "track_changes",
+            }
+        ]
+    )
+    assert validate_grounding(envelope, context) == []
+
+
+def test_auxiliary_header_footnote_comment_excerpts_are_not_editable() -> None:
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[],
+        auxiliary_blocks=[
+            {
+                "kind": "footnote",
+                "label": "Footnote 1",
+                "text": "See Smith (2020) for the calibration method.",
+                "truncated": False,
+            }
+        ],
+    )
+    envelope = _envelope(
+        proposals=[
+            {
+                "target_scope": "paragraph",
+                "original_excerpt": "See Smith (2020) for the calibration method.",
+                "proposed_text": "See Smith (2021) for the calibration method.",
+                "rationale": "Updates the citation.",
+                "mode_hint": "track_changes",
+            }
+        ]
+    )
+    errors = validate_grounding(envelope, context)
+    assert any("verbatim full paragraph" in error for error in errors)
+
+
 def test_selection_scope_accepts_exact_excerpt_with_whitespace_normalization() -> None:
     context = make_context(scope="selection", selection=SELECTION, context_fallback="none")
     envelope = _envelope(

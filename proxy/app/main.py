@@ -14,7 +14,8 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
 from .models import AssistantRequest, ProviderConfigRequest, ProviderModelsRequest
@@ -25,12 +26,21 @@ from .provider_config import (
     normalize_base_url,
     normalize_provider_config,
     requires_api_key,
-    save_provider_config,
+    save_provider_config_with_storage,
 )
 
 logger = logging.getLogger("word_assist.main")
 SERVICE_NAME = "word-ai-assist-proxy"
 SERVICE_VERSION = "1.1.0"
+
+
+def _resolve_addin_dist_dir(override: Path | None = None) -> Path:
+    if override is not None:
+        return Path(override)
+    configured = os.environ.get("WORD_AI_ASSIST_ADDIN_DIST", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[2] / "add-in" / "dist"
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
@@ -43,8 +53,11 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     env_path: Path | None = None,
+    addin_dist_dir: Path | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings.from_env()
+    dist_dir = _resolve_addin_dist_dir(addin_dist_dir)
+    dist_ready = (dist_dir / "taskpane.html").is_file()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -96,6 +109,7 @@ def create_app(
             "max_retries": current.max_retries,
             "max_context_chars": current.max_context_chars,
             "context_window_tokens": current.context_window_tokens,
+            "tokenizer_encoding": current.tokenizer_encoding,
             "max_history_chars": current.max_history_chars,
         }
 
@@ -176,16 +190,17 @@ def create_app(
 
         client: ProviderClient = request.app.state.provider
         try:
-            save_provider_config(config, env_path=request.app.state.env_path)
+            _, key_storage = save_provider_config_with_storage(config, env_path=request.app.state.env_path)
         except OSError as exc:
-            logger.error("Could not persist provider config to proxy/.env: %s", type(exc).__name__)
+            logger.error("Could not persist provider config: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=500,
                 detail={
                     "code": "provider_save_failed",
-                    "message": "The provider settings could not be written to proxy/.env. Check file permissions and try again.",
+                    "message": "The provider settings could not be saved to proxy/.env. Check file permissions and try again.",
                 },
             ) from exc
+        logger.info("Provider API key stored via %s (value not logged)", key_storage)
 
         client.update_provider(
             provider=config["provider"],
@@ -377,6 +392,24 @@ def create_app(
     @app.post("/v1/chat")
     async def chat(body: AssistantRequest, request: Request) -> StreamingResponse:
         return build_streaming_response(request, body, "chat")
+
+    if dist_ready:
+        @app.get("/", include_in_schema=False)
+        async def root_redirect() -> RedirectResponse:
+            return RedirectResponse(url="/taskpane.html", status_code=307)
+
+        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="taskpane")
+    else:
+        @app.get("/", include_in_schema=False)
+        @app.get("/taskpane.html", include_in_schema=False)
+        async def taskpane_not_built() -> dict[str, Any]:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "taskpane_not_built",
+                    "message": "The task pane bundle is not built. Run 'npm run build' in the add-in folder, then restart the proxy.",
+                },
+            )
 
     return app
 

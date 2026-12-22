@@ -31,6 +31,22 @@ export interface DocumentChunk {
   char_count: number;
 }
 
+export interface DocumentTable {
+  id: string;
+  /** Row-first cell text, normalized to plain text; may be truncated for very large tables. */
+  rows: string[][];
+  truncated: boolean;
+}
+
+export type AuxiliaryBlockKind = "header" | "footer" | "footnote" | "endnote" | "comment";
+
+export interface AuxiliaryBlock {
+  kind: AuxiliaryBlockKind;
+  label: string;
+  text: string;
+  truncated: boolean;
+}
+
 export interface ContextPayload {
   scope: ScopeMode;
   document_title: string;
@@ -44,6 +60,8 @@ export interface ContextPayload {
   total_chars: number;
   outline: OutlineEntry[];
   chunks: DocumentChunk[];
+  tables: DocumentTable[];
+  auxiliary_blocks: AuxiliaryBlock[];
   truncated: boolean;
 }
 
@@ -195,6 +213,7 @@ export interface HealthResponse {
   max_retries: number;
   max_context_chars: number;
   context_window_tokens?: number;
+  tokenizer_encoding?: string;
   max_history_chars: number;
 }
 

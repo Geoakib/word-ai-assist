@@ -174,6 +174,19 @@ describe("ProposalCard modes and actions", () => {
     expect(screen.getByText("Formatting applied to the document.")).toBeTruthy();
   });
 
+  it("strips inline Markdown from the diff and shows inline formatting badges", () => {
+    const { container } = renderProposal({
+      original_excerpt: "The old sentence.",
+      proposed_text: "The **new** *sentence*.",
+    });
+    const inline = container.querySelector(".diff-inline");
+    expect(inline?.textContent).not.toContain("*");
+    expect(inline?.textContent).toContain("new");
+    const formatting = screen.getByLabelText("Formatting changes");
+    expect(formatting.textContent).toContain("Inline bold");
+    expect(formatting.textContent).toContain("Inline italic");
+  });
+
   it("does not duplicate the comment action in Comment only mode", () => {
     renderProposal({}, "comments");
     expect(screen.queryByRole("button", { name: /Apply as Comment/ })).toBeNull();

@@ -38,8 +38,10 @@ BuiltInStyleName = Literal[
     "Emphasis",
 ]
 AlignmentName = Literal["left", "center", "right", "justified"]
+AuxiliaryBlockKind = Literal["header", "footer", "footnote", "endnote", "comment"]
 
 ParagraphText = Annotated[str, StringConstraints(max_length=20_000)]
+TableText = Annotated[str, StringConstraints(max_length=4_000)]
 
 
 class ChatTurn(BaseModel):
@@ -67,6 +69,23 @@ class DocumentChunk(BaseModel):
     char_count: int | None = Field(default=None, ge=0)
 
 
+class DocumentTable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=80)
+    rows: list[list[TableText]] = Field(default_factory=list, max_length=300)
+    truncated: bool = False
+
+
+class AuxiliaryBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: AuxiliaryBlockKind
+    label: str = Field(default="", max_length=200)
+    text: str = Field(default="", max_length=8_000)
+    truncated: bool = False
+
+
 class ContextPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -82,6 +101,8 @@ class ContextPayload(BaseModel):
     total_chars: int = Field(default=0, ge=0)
     outline: list[OutlineEntry] = Field(default_factory=list, max_length=500)
     chunks: list[DocumentChunk] = Field(default_factory=list, max_length=4000)
+    tables: list[DocumentTable] = Field(default_factory=list, max_length=100)
+    auxiliary_blocks: list[AuxiliaryBlock] = Field(default_factory=list, max_length=80)
     truncated: bool = False
 
 

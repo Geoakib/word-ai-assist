@@ -42,12 +42,14 @@ def _norm(text: str) -> str:
 
 
 def _context_haystack(context: ContextPayload) -> str:
+    table_cells = [cell for table in context.tables for row in table.rows for cell in row]
     parts = [
         context.selection,
         context.cursor_paragraph,
         *context.preceding_paragraphs,
         *context.following_paragraphs,
         *(chunk.text for chunk in context.chunks),
+        *table_cells,
     ]
     return _norm("\n\n".join(part for part in parts if part))
 

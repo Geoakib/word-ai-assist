@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .keyring_store import get_api_key as get_keyring_api_key
 from .provider_config import normalize_base_url_optional
 
 PROXY_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ALLOWED_ORIGINS = ("https://localhost:3000",)
+DEFAULT_ALLOWED_ORIGINS = ("https://localhost:3000", "https://localhost:8787")
 
 
 def _truthy(raw: object) -> bool:
@@ -45,12 +46,20 @@ class Settings:
     max_context_chars: int
     context_window_tokens: int
     max_history_chars: int
+    tokenizer_encoding: str
     log_level: str
 
     @classmethod
     def from_env(cls) -> "Settings":
+        process_api_key = os.environ.get("API_KEY", "").strip()
         load_dotenv(PROXY_ROOT / ".env", override=False)
-        return cls.from_mapping(os.environ)
+        settings = cls.from_mapping(os.environ)
+        # Process environment wins; otherwise Credential Manager wins over proxy/.env.
+        if not process_api_key and settings.api_base_url:
+            stored_key = get_keyring_api_key(settings.api_base_url)
+            if stored_key:
+                settings = replace(settings, api_key=stored_key)
+        return settings
 
     @classmethod
     def from_mapping(cls, env: Mapping[str, str]) -> "Settings":
@@ -86,6 +95,9 @@ class Settings:
         max_context_chars = int(value("MAX_CONTEXT_CHARS", "160000"))
         context_window_tokens = int(value("API_CONTEXT_WINDOW_TOKENS", "0"))
         max_history_chars = int(value("MAX_HISTORY_CHARS", "24000"))
+        tokenizer_encoding = value("TOKENIZER_ENCODING", "").strip()
+        if len(tokenizer_encoding) > 80 or any(ord(char) < 32 for char in tokenizer_encoding):
+            raise ValueError("TOKENIZER_ENCODING must be empty, 'auto', or a tiktoken encoding name up to 80 characters")
 
         if max_tokens < 1:
             raise ValueError("API_MAX_TOKENS must be at least 1")
@@ -121,6 +133,7 @@ class Settings:
             max_context_chars=max_context_chars,
             context_window_tokens=context_window_tokens,
             max_history_chars=max_history_chars,
+            tokenizer_encoding=tokenizer_encoding,
             log_level=value("LOG_LEVEL", "INFO").upper(),
         )
 

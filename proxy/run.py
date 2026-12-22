@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 import uvicorn
 
 from app.config import PROXY_ROOT, Settings
-from app.provider_config import normalize_api_key as _normalize_api_key, save_api_key
+from app.provider_config import normalize_api_key as _normalize_api_key, requires_api_key, save_api_key, save_api_key_with_storage
 
 
 def normalize_api_key(raw: str) -> str:
@@ -80,29 +81,69 @@ def main() -> None:
     parser.add_argument(
         "--set-api-key",
         action="store_true",
-        help="Prompt for an AI provider API key (hidden input) and save it as API_KEY in proxy/.env",
+        help="Prompt for an AI provider API key (hidden input) and save it in Credential Manager or proxy/.env",
     )
     parser.add_argument(
         "--stdin",
         action="store_true",
         help="With --set-api-key, read the key from standard input instead of prompting",
     )
+    parser.add_argument(
+        "--provider-status",
+        action="store_true",
+        help="Print redacted provider configuration status as JSON and exit (never prints the key)",
+    )
     args = parser.parse_args()
 
     if args.stdin and not args.set_api_key:
         parser.error("--stdin requires --set-api-key")
+    if args.provider_status and args.set_api_key:
+        parser.error("--provider-status cannot be combined with --set-api-key")
+
+    if args.provider_status:
+        settings = Settings.from_env()
+        key_required = requires_api_key(settings.api_base_url)
+        configured = bool(
+            settings.api_base_url
+            and settings.model
+            and (settings.api_key or not key_required)
+        )
+        print(
+            json.dumps(
+                {
+                    "provider": settings.provider_name,
+                    "base_url": settings.api_base_url,
+                    "model": settings.model,
+                    "protocol": settings.resolve_protocol() if settings.api_base_url and settings.model else "chat",
+                    "configured": configured,
+                    "api_key_configured": bool(settings.api_key),
+                    "requires_api_key": key_required,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
 
     if args.set_api_key:
         key = read_api_key(args.stdin)
         try:
-            target = save_api_key(key)
+            current_settings = Settings.from_env()
+            base_url = current_settings.api_base_url
+        except Exception:
+            base_url = ""
+        try:
+            target, storage = save_api_key_with_storage(key, base_url=base_url)
         except OSError as exc:
             raise SystemExit(f"Could not write {PROXY_ROOT / '.env'}: {exc}") from exc
-        print(f"Saved API key as API_KEY in {target} (gitignored; value not echoed).")
+        if storage == "keyring":
+            print("Saved API key in Windows Credential Manager (value not echoed).")
+            print(f"Provider settings remain in {target} (gitignored); API_KEY is no longer required there.")
+        else:
+            print(f"Saved API key as API_KEY in {target} (gitignored; value not echoed).")
         if os.environ.get("API_KEY", "").strip():
             print(
                 "Note: OS environment variable API_KEY is also set and takes precedence "
-                "over proxy/.env. Unset it or update it separately."
+                "over stored settings. Unset it or update it separately."
             )
         print("Use the Connect API card in the task pane to choose the provider, model, and base URL.")
         print("If a proxy is already running with provider settings configured, restart it to reload the key.")

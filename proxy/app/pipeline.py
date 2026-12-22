@@ -85,7 +85,14 @@ async def run_assistant_stream(
     quick_action = request.quick_action or ""
     query = f"{user_request}\n{quick_action}".strip()
     edit_required = generation_kind == "edit" or detect_edit_intent(user_request)
-    prepared = prepare_context(request.context, query, settings.max_context_chars, settings.context_window_tokens)
+    prepared = prepare_context(
+        request.context,
+        query,
+        settings.max_context_chars,
+        settings.context_window_tokens,
+        tokenizer_encoding=settings.tokenizer_encoding,
+        model=settings.model,
+    )
     trace = RequestTrace(
         request_id=request_id,
         kind=generation_kind,

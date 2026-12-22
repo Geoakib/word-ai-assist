@@ -4,7 +4,13 @@ import ipaddress
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
+
+from .keyring_store import delete_api_key as delete_keyring_api_key
+from .keyring_store import set_api_key as set_keyring_api_key
+
+KeyStorage = Literal["keyring", "env", "none"]
 
 PROXY_ROOT = Path(__file__).resolve().parent.parent
 
@@ -184,9 +190,11 @@ def _update_env_file(
     *,
     env_path: Path | None = None,
     template_path: Path | None = None,
+    remove_fields: set[str] | None = None,
 ) -> Path:
     target = env_path or (PROXY_ROOT / ".env")
     template = template_path or (PROXY_ROOT / ".env.example")
+    remove = remove_fields or set()
 
     if target.exists():
         lines = target.read_text(encoding="utf-8").splitlines()
@@ -204,6 +212,9 @@ def _update_env_file(
             continue
         env_name = stripped.split("=", 1)[0].strip()
         field = _ENV_TO_FIELD.get(env_name)
+        if field is not None and field in remove:
+            written.add(field)
+            continue
         if field is not None and field in updates:
             if field not in written:
                 updated.append(f"{env_name}={updates[field]}")
@@ -231,14 +242,88 @@ def _update_env_file(
     return target
 
 
+def _read_env_value(env_path: Path | None, name: str) -> str:
+    env_value = os.environ.get(name, "").strip()
+    if env_value:
+        return env_value
+    target = env_path or (PROXY_ROOT / ".env")
+    if target.exists():
+        for line in target.read_text(encoding="utf-8").splitlines():
+            stripped = line.lstrip()
+            if "=" not in stripped or stripped.startswith("#"):
+                continue
+            env_name, value = stripped.split("=", 1)
+            if env_name.strip() == name:
+                return value.strip().strip('"').strip("'")
+    return ""
+
+
+def save_provider_config_with_storage(
+    config: Mapping[str, str],
+    env_path: Path | None = None,
+    template_path: Path | None = None,
+) -> tuple[Path, KeyStorage]:
+    """Save provider settings; store API_KEY in Credential Manager when available.
+
+    Falls back to writing API_KEY into proxy/.env when keyring is unavailable/disabled.
+    """
+    values = {field: config[field] for field in _FIELD_ORDER}
+    api_key = values.get("api_key", "").strip()
+    base_url = values.get("base_url", "").strip()
+    values_without_key = {field: value for field, value in values.items() if field != "api_key"}
+
+    if api_key and base_url and set_keyring_api_key(base_url, api_key):
+        target = _update_env_file(
+            values_without_key,
+            env_path=env_path,
+            template_path=template_path,
+            remove_fields={"api_key"},
+        )
+        return target, "keyring"
+
+    if not api_key and base_url and delete_keyring_api_key(base_url):
+        target = _update_env_file(
+            values_without_key,
+            env_path=env_path,
+            template_path=template_path,
+            remove_fields={"api_key"},
+        )
+        return target, "none"
+
+    values["api_key"] = api_key
+    target = _update_env_file(values, env_path=env_path, template_path=template_path)
+    return target, ("env" if api_key else "none")
+
+
 def save_provider_config(
     config: Mapping[str, str],
     env_path: Path | None = None,
     template_path: Path | None = None,
 ) -> Path:
-    """Atomically write provider settings into proxy/.env, preserving unrelated settings."""
-    values = {field: config[field] for field in _FIELD_ORDER}
-    return _update_env_file(values, env_path=env_path, template_path=template_path)
+    """Persist provider settings and return the updated env file path."""
+    target, _ = save_provider_config_with_storage(config, env_path=env_path, template_path=template_path)
+    return target
+
+
+def save_api_key_with_storage(
+    key: str,
+    env_path: Path | None = None,
+    template_path: Path | None = None,
+    *,
+    base_url: str | None = None,
+) -> tuple[Path, KeyStorage]:
+    normalized = normalize_api_key(key)
+    resolved_base = (base_url or "").strip() or _read_env_value(env_path, "API_BASE_URL")
+    if resolved_base and set_keyring_api_key(resolved_base, normalized):
+        target = _update_env_file(
+            {},
+            env_path=env_path,
+            template_path=template_path,
+            remove_fields={"api_key"},
+        )
+        return target, "keyring"
+    target = _update_env_file({"api_key": normalized}, env_path=env_path, template_path=template_path)
+    return target, "env"
 
 
 def save_api_key(
@@ -246,6 +331,6 @@ def save_api_key(
     env_path: Path | None = None,
     template_path: Path | None = None,
 ) -> Path:
-    """Atomically update API_KEY in proxy/.env (CLI path), preserving provider settings."""
-    normalized = normalize_api_key(key)
-    return _update_env_file({"api_key": normalized}, env_path=env_path, template_path=template_path)
+    """Atomically update API_KEY in proxy/.env when keyring is unavailable (CLI fallback)."""
+    target, _ = save_api_key_with_storage(key, env_path=env_path, template_path=template_path)
+    return target

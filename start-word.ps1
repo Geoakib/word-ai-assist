@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
   [switch]$CheckOnly,
-  [switch]$ServicesOnly
+  [switch]$ServicesOnly,
+  [switch]$InstallStartup,
+  [switch]$RemoveStartup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +19,8 @@ $certFile = Join-Path $certDir 'localhost.crt'
 $keyFile = Join-Path $certDir 'localhost.key'
 $viteBin = Join-Path $addinDir 'node_modules\.bin\vite.cmd'
 $manifestTool = Join-Path $addinDir 'node_modules\.bin\office-addin-manifest.cmd'
+$distDir = Join-Path $addinDir 'dist'
+$distTaskpane = Join-Path $distDir 'taskpane.html'
 $addinId = '4cb9cb3a-c3ab-4bea-9a67-08d2c14734ff'
 $failures = 0
 $warnings = 0
@@ -42,6 +46,109 @@ function Test-ListeningPort {
   param([int]$Port)
   $connections = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
   return [bool]$connections
+}
+
+function Get-TaskpaneDistState {
+  $taskpane = Join-Path $script:addinDir 'dist\taskpane.html'
+  if (-not (Test-Path -LiteralPath $taskpane)) {
+    return @{ Exists = $false; Stale = $false; NeedsBuild = $true; Taskpane = $taskpane }
+  }
+  $latest = Get-ChildItem -LiteralPath $script:addinDir -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.FullName -notmatch '\\(node_modules|dist)\\' -and (
+        $_.FullName -match '\\src\\' -or
+        $_.Name -in @('taskpane.html', 'package.json', 'package-lock.json', 'vite.config.ts', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.node.json')
+      )
+    } |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+  $taskpaneTime = (Get-Item -LiteralPath $taskpane).LastWriteTimeUtc
+  $stale = [bool]($latest -and $latest.LastWriteTimeUtc -gt $taskpaneTime.AddSeconds(1))
+  return @{
+    Exists = $true
+    Stale = $stale
+    NeedsBuild = $stale
+    Taskpane = $taskpane
+    Latest = $latest
+  }
+}
+
+function Build-TaskpaneBundle {
+  Write-Host 'Building the task pane bundle for static serving (npm run build)...' -ForegroundColor Cyan
+  Push-Location $script:addinDir
+  & npm.cmd run build
+  $buildCode = $LASTEXITCODE
+  Pop-Location
+  if ($buildCode -ne 0) {
+    Write-Host '[FAIL] npm run build failed. Fix the build error and rerun.' -ForegroundColor Red
+    return $false
+  }
+  if (-not (Test-Path -LiteralPath $script:distTaskpane)) {
+    Write-Host "[FAIL] Build finished but $($script:distTaskpane) is missing." -ForegroundColor Red
+    return $false
+  }
+  return $true
+}
+
+function Install-ProxyStartupTask {
+  $taskName = 'Word AI Assist Proxy'
+  $runPy = Join-Path $script:proxyDir 'run.py'
+  $pythonw = Join-Path $script:proxyDir '.venv\Scripts\pythonw.exe'
+  if (-not (Test-Path -LiteralPath $script:python)) {
+    Write-Host '[FAIL] Proxy virtual environment is missing. Run .\start-word.ps1 once before installing startup.' -ForegroundColor Red
+    return $false
+  }
+  if (-not (Test-Path -LiteralPath $runPy)) {
+    Write-Host "[FAIL] Proxy launcher not found at $runPy" -ForegroundColor Red
+    return $false
+  }
+  $certStatus = Get-CertificateStatus -CertPath $script:proxyConfig.CertFile -KeyPath $script:proxyConfig.KeyFile
+  if (-not $certStatus.Ok) {
+    Write-Host "[FAIL] TLS certificate is not ready: $($certStatus.Message) Run .\start-word.ps1 once first." -ForegroundColor Red
+    return $false
+  }
+
+  if (Test-Path -LiteralPath $pythonw) {
+    $action = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$runPy`"" -WorkingDirectory $script:proxyDir
+  } else {
+    $psCommand = "& '$($script:python)' '$runPy'"
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+      -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"$psCommand`"" `
+      -WorkingDirectory $script:proxyDir
+  }
+  try {
+    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+      -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+      -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
+      -Settings $settings -Description 'Starts the local Word AI Assist proxy at Windows sign-in.' -Force | Out-Null
+    Write-Host "[PASS] Registered logon task '$taskName'. The proxy starts at sign-in and on failure restarts up to 3 times." -ForegroundColor Green
+    Write-Host 'Keep the venv and proxy/.env in place; run .\start-word.ps1 -RemoveStartup to remove the task.'
+    return $true
+  } catch {
+    Write-Host "[FAIL] Could not register startup task: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host 'If access was denied, open PowerShell as administrator and retry -InstallStartup.'
+    return $false
+  }
+}
+
+function Remove-ProxyStartupTask {
+  $taskName = 'Word AI Assist Proxy'
+  $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if (-not $existing) {
+    Write-Host "No '$taskName' startup task is registered." -ForegroundColor Green
+    return $true
+  }
+  try {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    Write-Host "[PASS] Removed logon task '$taskName'." -ForegroundColor Green
+    return $true
+  } catch {
+    Write-Host "[FAIL] Could not remove startup task: $($_.Exception.Message)" -ForegroundColor Red
+    return $false
+  }
 }
 
 function Read-EnvFileValue {
@@ -201,6 +308,26 @@ function Start-WordAssistProxy {
 }
 
 function Get-ProviderState {
+  if ((Test-Path -LiteralPath $script:python) -and (Test-Path -LiteralPath (Join-Path $script:proxyDir 'run.py'))) {
+    try {
+      $raw = & $script:python (Join-Path $script:proxyDir 'run.py') --provider-status 2>$null | Out-String
+      if ($LASTEXITCODE -eq 0 -and $raw.Trim().Length -gt 0) {
+        $status = $raw | ConvertFrom-Json
+        $base = [string]$status.base_url
+        $isLocal = [bool]($base -match '^https?://(\[::1\]|localhost|127\.0\.0\.1|([a-z0-9-]+\.)?localhost)(:|\/|$)')
+        return @{
+          Configured = [bool]$status.configured
+          Provider = [string]$status.provider
+          Model = [string]$status.model
+          BaseUrl = $base
+          Local = $isLocal
+          Source = 'saved provider configuration or OS environment variables'
+        }
+      }
+    } catch {
+      # Fall through to the file-based check below.
+    }
+  }
   $base = $env:API_BASE_URL
   $model = $env:API_MODEL
   $key = $env:API_KEY
@@ -273,6 +400,19 @@ try {
   $proxyConfig = Get-ProxyConfig
 } catch {
   Write-Host "[FAIL] $($_.Exception.Message)" -ForegroundColor Red
+  exit 1
+}
+
+if ($InstallStartup -and $RemoveStartup) {
+  Write-Host '[FAIL] Use either -InstallStartup or -RemoveStartup, not both.' -ForegroundColor Red
+  exit 1
+}
+if ($InstallStartup) {
+  if (Install-ProxyStartupTask) { exit 0 }
+  exit 1
+}
+if ($RemoveStartup) {
+  if (Remove-ProxyStartupTask) { exit 0 }
   exit 1
 }
 
@@ -367,9 +507,17 @@ if ($health -and $health.status -eq 'ok') {
 }
 
 if (Test-ListeningPort -Port 3000) {
-  Write-Pass 'Task pane dev server is listening on https://localhost:3000'
+  Write-Pass 'Optional Vite dev server is listening on https://localhost:3000'
 } else {
-  Write-Warn 'Task pane dev server is not running yet (the launcher/npm run sideload starts it).'
+  Write-Pass 'Task pane will be served by the local proxy from add-in/dist (no Vite process required)'
+}
+$distState = Get-TaskpaneDistState
+if ($distState.Exists -and -not $distState.Stale) {
+  Write-Pass "Built task pane bundle present ($($distState.Taskpane))"
+} elseif ($distState.Exists) {
+  Write-Warn 'Built task pane bundle is older than the add-in source; the launcher will rebuild it.'
+} else {
+  Write-Warn 'Built task pane bundle is missing; the launcher will run npm run build.'
 }
 
 $wordProcesses = Get-Process WINWORD -ErrorAction SilentlyContinue
@@ -429,6 +577,14 @@ if (-not (Test-Path $viteBin)) {
   Pop-Location
 }
 
+$distState = Get-TaskpaneDistState
+if ($distState.NeedsBuild) {
+  if (-not (Build-TaskpaneBundle)) {
+    exit 1
+  }
+  Write-Host 'Task pane bundle built.' -ForegroundColor Green
+}
+
 $health = Get-ProxyHealth
 $proxyInfo = Get-ProxyProcessInfo
 if ($health -and $proxyInfo -and $proxyInfo.Stale) {
@@ -469,30 +625,15 @@ if ($health -and $health.provider_configured) {
 }
 
 if ($ServicesOnly) {
-  if (Test-ListeningPort -Port 3000) {
-    Write-Host 'Task pane server is already running on https://localhost:3000.' -ForegroundColor Green
-  } else {
-    Write-Host 'Starting task pane server (Vite) in a separate PowerShell window (minimized)...' -ForegroundColor Cyan
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoExit', '-ExecutionPolicy', 'Bypass', '-Command', 'npm run dev') -WorkingDirectory $addinDir -WindowStyle Minimized | Out-Null
-    $viteDeadline = (Get-Date).AddSeconds(25)
-    do {
-      Start-Sleep -Milliseconds 600
-      $viteReady = Test-ListeningPort -Port 3000
-    } while (-not $viteReady -and (Get-Date) -lt $viteDeadline)
-    if (-not $viteReady) {
-      Write-Host '[FAIL] Vite did not start on port 3000. Check the minimized Vite window.' -ForegroundColor Red
-      exit 1
-    }
-    Write-Host 'Vite is running on https://localhost:3000.' -ForegroundColor Green
-  }
   Write-Host ''
-  Write-Host 'Services are running. In the open Word window, click "Retry" in the add-in pane (or close the pane and click Home > AI Assist > Word AI Assist).'
-  Write-Host 'Keep the minimized proxy and Vite PowerShell windows open while using the add-in.'
+  Write-Host "Task pane is served by the local proxy at $($proxyConfig.DisplayUrl)/taskpane.html." -ForegroundColor Green
+  Write-Host 'In the open Word window, click "Retry" in the add-in pane (or close the pane and click Home > AI Assist > Word AI Assist).'
+  Write-Host 'Keep the minimized proxy PowerShell window open while using the add-in.'
   exit 0
 }
 
 Write-Host ''
-Write-Host 'Starting Vite (if needed), registering the manifest, and launching Word...' -ForegroundColor Cyan
+Write-Host 'Registering the manifest and launching Word...' -ForegroundColor Cyan
 Push-Location $addinDir
 & npm.cmd run sideload
 $sideloadCode = $LASTEXITCODE
@@ -502,19 +643,21 @@ if ($sideloadCode -ne 0) {
   exit 1
 }
 
-$deadline = (Get-Date).AddSeconds(20)
-do {
-  $paneReady = Test-ListeningPort -Port 3000
-  if ($paneReady) { break }
-  Start-Sleep -Milliseconds 600
-} while ((Get-Date) -lt $deadline)
+$paneReady = $false
+try {
+  $paneResponse = Invoke-WebRequest -Uri "$($proxyConfig.DisplayUrl)/taskpane.html" -UseBasicParsing -TimeoutSec 5
+  $paneReady = ($paneResponse.StatusCode -eq 200)
+} catch {
+  $paneReady = $false
+}
 
 if ($paneReady) {
   Write-Host ''
   Write-Host 'Ready. In Word: Home > AI Assist > Word AI Assist.'
+  Write-Host "Task pane UI is served at $($proxyConfig.DisplayUrl)/taskpane.html by the local proxy."
   Write-Host 'If the pane shows "Connect API", choose a provider, confirm the model and base URL, paste your API key, and click "Save & connect".'
-  Write-Host 'Keep the proxy PowerShell window (and the Vite process started by sideload) running while you use the pane.'
+  Write-Host 'Keep the proxy PowerShell window running while you use the pane. No Vite server is required.'
 } else {
-  Write-Host '[FAIL] Vite did not start on port 3000. Check the npm run sideload output above.' -ForegroundColor Red
+  Write-Host '[FAIL] The local proxy is not serving the built task pane at /taskpane.html. Check that add-in/dist was built and the proxy window is healthy.' -ForegroundColor Red
   exit 1
 }

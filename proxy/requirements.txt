@@ -3,3 +3,5 @@ uvicorn[standard]>=0.41,<1
 httpx>=0.28,<1
 pydantic>=2.14,<3
 python-dotenv>=1.2,<2
+keyring>=25,<26
+pywin32-ctypes>=0.2.2; sys_platform == "win32"

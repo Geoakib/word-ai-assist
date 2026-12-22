@@ -19,9 +19,13 @@ Repository: **https://github.com/Geoakib/word-ai-assist** · License: MIT (see `
   - **Diff Preview** — applies the edit directly to the document.
 - **Insert new content** at the selection, after/before a paragraph, at the cursor, or at the end of a blank document.
 - **Apply basic text/paragraph formatting** — bold, italic, underline, strikethrough, Word styles (headings, Title, Quote, Caption, etc.), alignment, font name, font size, and font color.
-- **Work with tables one cell or paragraph at a time** — insert a caption above a table by anchoring on the non-table paragraph before it; table *layout* changes (borders, column widths, shading, merged cells, decimal alignment, repeat-header rows) are not supported.
-- **Recover your session** after a pane reload and **regenerate** the last reply.
-- Keep your API key local: it is saved only in the gitignored `proxy/.env`, never in the browser bundle.
+- **Work with tables one cell or paragraph at a time.** Full-document and surrounding context include each table as a Markdown grid so the AI understands rows and columns; edit one cell paragraph at a time. Insert a caption above a table by anchoring on the non-table paragraph before it. Table *layout* changes (borders, column widths, shading, merged cells, decimal alignment, repeat-header rows) are not supported.
+- **Keep surrounding document context in view.** Full-document/surrounding context includes running headers/footers, footnotes/endnotes, and existing comments as read-only reference blocks. They are never offered as edit targets.
+- **Use mixed inline formatting.** Suggestions can include `**bold**`, `*italic*`, and `***bold italic***` inside proposed text, applied as individual Word runs; whole-paragraph styles, alignment, and fonts use the structured formatting options.
+- **Work on large documents.** Paragraph properties and table cell values are read in batches (250 paragraphs / 400 cells per sync) to reduce Office.js payload stress on long manuscripts.
+- **Run the proxy at sign-in (optional).** The launcher can register an opt-in Windows Scheduled Task with `-InstallStartup` and remove it with `-RemoveStartup`.
+- **Store the API key in Windows Credential Manager.** New saves use the OS credential vault through `keyring` when available, with `proxy/.env` kept only as a fallback. The key is never bundled into the frontend.
+- **Optional accurate token counting.** Install `tiktoken` and set `TOKENIZER_ENCODING` to use exact token counts for context trimming; otherwise the built-in CJK-aware heuristic is used.
 
 > **Important:** nothing changes in Word until you click **Accept** on a suggestion. **Reject** never touches the document.
 
@@ -60,11 +64,22 @@ The launcher will:
 
 1. Run a preflight check (Word, certificates, Python environment, Node dependencies, manifest, proxy).
 2. Install missing Office dev certificates, create `proxy\.venv`, and install add-in packages if needed.
-3. Start the local HTTPS proxy on `https://localhost:8787` in a minimized PowerShell window.
-4. Start the task pane dev server on `https://localhost:3000` and register/launch Word.
-5. Print `Ready. In Word: Home > AI Assist > Word AI Assist.`
+3. Build `add-in\dist` when missing or stale (the proxy serves this static bundle directly — no Vite process is required at runtime).
+4. Start the local HTTPS proxy on `https://localhost:8787` in a minimized PowerShell window.
+5. Register/launch Word with the manifest pointing at `https://localhost:8787/taskpane.html`.
+6. Print `Ready. In Word: Home > AI Assist > Word AI Assist.`
 
-> The first launch can take a moment while dependencies and certificates are installed. If Windows shows a certificate trust prompt, accept it. Keep the minimized proxy and Vite windows open while using the add-in.
+> The first launch can take a moment while dependencies, certificates, and the task pane bundle are built. If Windows shows a certificate trust prompt, accept it. Keep the minimized proxy window open while using the add-in.
+
+### Optional: start the proxy automatically at sign-in
+
+After a successful first launch you can register a Windows logon Scheduled Task for the proxy:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -InstallStartup
+```
+
+Remove it at any time with `.\start-word.ps1 -RemoveStartup`. The task runs `proxy/run.py` directly with `pythonw.exe` (hidden console), retries after failures up to 3 times, and requires the proxy venv and TLS certificate to be ready. It is intentionally **opt-in**; you still open Word and click **Home > AI Assist > Word AI Assist** as usual.
 
 ### 3. Open the add-in in Word
 
@@ -100,7 +115,7 @@ Start just the local services without opening another Word window:
 powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -ServicesOnly
 ```
 
-Wait for `Vite is running on https://localhost:3000`, then click **Retry** in the add-in pane (or close and reopen the pane).
+Wait for `Task pane is served by the local proxy at https://localhost:8787/taskpane.html`, then click **Retry** in the add-in pane (or close and reopen the pane). Only the proxy process is needed; the optional Vite dev server is not required.
 
 To check your setup without launching anything:
 
@@ -108,7 +123,7 @@ To check your setup without launching anything:
 powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -CheckOnly
 ```
 
-To stop, close Word and the minimized proxy/Vite windows, or run `cd add-in; npm run stop` to stop the sideload Vite process.
+To stop, close Word and the minimized proxy window. If you previously registered a sideload debugging session, `cd add-in; npm run stop` stops it and unregisters the developer manifest.
 
 ---
 
@@ -121,10 +136,10 @@ The **Scope** control decides what document content is sent to the proxy:
 | Scope | What is sent | Best for |
 |---|---|---|
 | **Selection** | The selected text, or the paragraph at the cursor if nothing is selected | Rewriting a sentence or paragraph |
-| **Surrounding** | The selection/cursor paragraph plus up to 3 paragraphs before and after | Checking tone, transitions, or flow |
-| **Full doc** | All body paragraphs, with an outline and chunked content for long documents | Whole-document questions, consistency checks, or drafting in an empty document |
+| **Surrounding** | The selection/cursor paragraph, up to 3 paragraphs before and after, relevant Markdown tables, and read-only headers/footers/footnotes/comments | Checking tone, transitions, or flow |
+| **Full doc** | All body paragraphs, a heading outline, chunked content, all tables as Markdown grids, and read-only headers/footers/footnotes/endnotes/comments | Whole-document questions, consistency checks, or drafting in an empty document |
 
-Table cell text is read as ordinary paragraph text. Table structure and visual formatting are not represented.
+Table cell text is included in `<document_tables>` as Markdown grids (`| Col 1 | Col 2 |`) for structure, while flat table paragraphs are omitted from body chunks to avoid duplication. Table text remains editable only as exact single-cell paragraph excerpts; visual table formatting (borders, widths, shading) is not represented, and edits happen one cell at a time.
 
 ### Step 2 — Choose how Accept will apply changes
 
@@ -184,16 +199,22 @@ Word AI Assist can propose basic **text and paragraph formatting**:
 - `style`: `Normal`, `Title`, `Subtitle`, `Heading1`–`Heading9`, `Quote`, `IntenseQuote`, `Caption`, `NoSpacing`, `ListParagraph`, `Strong`, `Emphasis`
 - `alignment`: `left`, `center`, `right`, `justified`
 - `font_name`, `font_size` (4–400 pt), `font_color` (`#RRGGBB`)
+- **Inline mixed formatting** inside proposed text: `**bold**`, `*italic*`, and `***bold italic***` (nested combinations work; escape literal stars with `\*`). Only these inline markers are interpreted; headings/lists/links/underscores/code fences are not.
 
 How it behaves:
 
 - For a formatting-only request, the card shows the formatting badges with **“Text unchanged — only formatting will be applied.”** Accept applies the formatting to the verified target.
-- For combined text + formatting, both the diff and formatting badges are shown.
+- For combined text + formatting, both the diff and formatting badges are shown. Inline Markdown markers are stripped from the diff and shown as **Inline bold / Inline italic / Inline bold + italic** badges; the applier inserts the text as separate bold/italic Word runs.
 - In **Comment only** mode, Accept adds a comment describing the formatting suggestion; the document formatting is left untouched.
-- In **Track Changes** mode, Word tracking is enabled while the formatting is applied and restored afterward.
-- Use plain text instructions, not Markdown. The model is instructed to put formatting in structured fields rather than `**bold**` or `# heading` markers.
+- In **Track Changes** mode, Word tracking is enabled while formatting is applied and restored afterward.
+- Use plain text instructions. The model may emit inline `**bold**` / `*italic*` markers for mixed formatting and a structured `formatting` object for whole-target style, alignment, and font changes.
 
 **Formatting not supported:** table layout/structure — borders, column widths, row heights, shading, merged/split cells, decimal alignment, repeat-header rows, table creation/removal, images, and styles outside the built-in list above. Table edits must target one cell or paragraph at a time.
+
+### Table and auxiliary context
+
+- **Tables:** Word AI Assist sends each table as a Markdown grid inside `<document_tables>` (synthetic `Col 1`, `Col 2`, … headers plus rows). Flat table paragraphs are omitted from body chunks so table content is not duplicated. You still edit one cell paragraph at a time using its exact plain text; whole-table replacements are refused. Captions above a table must anchor on the non-table paragraph immediately before the table.
+- **Headers/footers/footnotes/endnotes/comments:** Full-doc and surrounding scopes include these as read-only `<document_auxiliary>` blocks (headers/footers via WordApi 1.1, comments via 1.4, footnotes/endnotes via 1.5). Use them for consistency/citation checks, but they are never editable targets — the prompt and grounding both reject proposals whose excerpt comes only from these blocks.
 
 ### Table safety
 
@@ -216,6 +237,14 @@ Open the **gear icon** in the header (or the initial **Connect API** card):
 
 The header status, the saved provider settings, and `GET https://localhost:8787/health` all confirm the current state. The API key is never returned by the proxy and never appears in the built task pane files.
 
+### Where the API key is stored
+
+- **Windows Credential Manager (preferred):** when `keyring` is available (it is in `proxy/requirements.txt`), saving a provider configuration stores the API key in the OS Credential Manager under service `word-ai-assist-proxy`, keyed by the normalized base URL. `proxy/.env` keeps the non-secret provider settings and the `API_KEY` line is removed.
+- **`proxy/.env` fallback:** if `keyring` is not installed, disabled (`WORD_AI_ASSIST_KEYRING=off`), or has no working backend, the key is written to `proxy/.env` exactly as before.
+- **Existing configurations:** a saved `API_KEY` in `proxy/.env` still works and is used as a fallback when Credential Manager has no entry for that base URL. Your existing `.env` was not migrated automatically; the next **Save & connect** or `run.py --set-api-key` moves the key to Credential Manager and removes it from `.env`.
+- **Precedence:** process environment `API_KEY` > Windows Credential Manager > `proxy/.env`.
+- **Inspection:** `proxy\run.py --provider-status` prints a redacted JSON status (provider, base URL, model, protocol, configured flags) without the key; the launcher uses it for preflight.
+
 ### Advanced: `proxy/.env` and CLI
 
 The pane normally manages `proxy/.env` for you. For manual setup, edit these generic variables:
@@ -235,8 +264,9 @@ API_KEY=your-provider-key
 - Redirects (3xx) are not followed, so keys are not forwarded to another host.
 - A remote base URL requires a key; localhost can be keyless.
 - After editing `.env` manually, restart the proxy (the launcher detects a stale proxy and restarts a recognized Word AI Assist proxy).
+- Optional accurate token counting: install `proxy\requirements-optional.txt` (`tiktoken`) and set `TOKENIZER_ENCODING=cl100k_base`, `o200k_base`, or `auto`. If unavailable, the proxy logs no error and falls back to its CJK-aware heuristic; prepared context metadata reports `tokenizer: heuristic` or `tokenizer: tiktoken:<name>`.
 
-Optional key-only CLI (updates `API_KEY` and preserves other lines):
+Optional key-only CLI (updates `API_KEY`, preferring Credential Manager, and preserves other lines):
 
 ```powershell
 cd C:\path\to\word-ai-assist\proxy
@@ -255,7 +285,8 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | `API_BASE_URL` | empty | Provider root URL. HTTPS for remote hosts; HTTP only for loopback. |
 | `API_MODEL` | empty | Exact model ID. |
 | `API_PROTOCOL` | `auto` | `chat`, `messages`, or `auto`. |
-| `API_KEY` | empty | Provider key; required for remote providers, optional for localhost. |
+| `API_KEY` | empty | Provider key; required for remote providers, optional for localhost. Stored in Credential Manager when keyring is available; `.env` is the fallback. |
+| `WORD_AI_ASSIST_KEYRING` | auto | Set `off` to force `.env` storage/reading instead of Windows Credential Manager. |
 | `API_MAX_TOKENS` | `4096` | Sent as `max_tokens`. |
 | `API_TEMPERATURE` | blank | Blank omits the parameter. Messages accepts 0–1; Chat Completions accepts 0–2. |
 | `API_TIMEOUT_SECONDS` | `120` | Upstream read timeout. |
@@ -265,12 +296,16 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | `PROXY_HOST` | `127.0.0.1` | Keep it on loopback. |
 | `PROXY_PORT` | `8787` | If changed, also update `VITE_PROXY_URL` in `add-in/.env`. |
 | `PROXY_TLS` | `auto` | `auto`/`on` use trusted Office dev certs; `off` serves HTTP for isolated testing. |
-| `ALLOWED_ORIGINS` | `https://localhost:3000` | Comma-separated exact origins; `*` is rejected. |
+| `ALLOWED_ORIGINS` | `https://localhost:3000,https://localhost:8787` | Comma-separated exact origins; `*` is rejected. |
 | `MAX_CONTEXT_CHARS` | `160000` | Character budget for document context (minimum 4,000). |
-| `API_CONTEXT_WINDOW_TOKENS` | `0` | Optional token cap for prepared context; `0` disables. CJK-aware estimator. |
+| `API_CONTEXT_WINDOW_TOKENS` | `0` | Optional token cap for prepared context; `0` disables. Uses optional tiktoken when configured, otherwise a CJK-aware heuristic. |
+| `TOKENIZER_ENCODING` | blank | Optional: empty = heuristic; `cl100k_base`/`o200k_base` = tiktoken encoding; `auto` = model-based tiktoken selection with fallback. Requires `requirements-optional.txt`. |
 | `MAX_HISTORY_CHARS` | `24000` | Character budget for prior conversation turns. |
 | `PROXY_SSL_CERTFILE`, `PROXY_SSL_KEYFILE` | blank | Explicit certificate paths; otherwise Office dev certs are auto-detected. |
+| `WORD_AI_ASSIST_ADDIN_DIST` | blank | Optional override for the built task pane directory served by the proxy (default `add-in/dist`). |
 | `LOG_LEVEL` | `INFO` | Console verbosity. A redacted metadata-only trace is written to `proxy/logs/requests.jsonl` (gitignored; no keys, document text, prompts, or excerpts). |
+
+`ALLOWED_ORIGINS` defaults to `https://localhost:3000,https://localhost:8787` (8787 is the static task pane origin; 3000 remains for optional Vite development).
 
 `add-in/.env` only needs `VITE_PROXY_URL` (default `https://localhost:8787`). No secrets belong there.
 
@@ -280,11 +315,14 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 
 | Symptom | What to do |
 |---|---|
-| **The add-in pane is blank / can't reach the page / "ADD-IN ERROR"** | The local dev servers are probably stopped. Run `powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -ServicesOnly` from the repo root, wait for Vite to start, then click **Retry** in the pane. If Word is closed, run `Start Word AI Assist.cmd`. |
-| **Word opens, but the add-in doesn't load or the ribbon button is missing** | Run `start-word.ps1 -CheckOnly` to see failures, then `start-word.ps1` again. Save your Word work and restart Word after the manifest is registered. Ensure the proxy and Vite windows stay open. |
+| **The add-in pane is blank / can't reach the page / "ADD-IN ERROR"** | The local proxy is probably stopped or the pane bundle is missing. Run `powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -ServicesOnly` from the repo root, wait for the proxy to serve `https://localhost:8787/taskpane.html`, then click **Retry** in the pane. If Word is closed, run `Start Word AI Assist.cmd`. |
+| **Word opens, but the add-in doesn't load or the ribbon button is missing** | Run `start-word.ps1 -CheckOnly` to see failures, then `start-word.ps1` again. Save your Word work and restart Word after the manifest is registered. Only the proxy window needs to stay open; Vite is optional. |
 | **First launch says certificates are missing or HTTPS is untrusted** | Run `cd add-in; npm install --include=dev; npm run certs:install`, then relaunch. Accept the Windows trust prompt. For isolated HTTP-only testing set `PROXY_TLS=off` and update `VITE_PROXY_URL` accordingly. |
 | **Pane header says Proxy offline** | Start services with `start-word.ps1 -ServicesOnly`, confirm `https://localhost:8787/health` responds, then click the header status to re-check. |
-| **Connect API card or API key missing** | Fill in the provider, base URL, model, and key (unless localhost), then click **Save & connect**. Changing a remote base URL requires re-entering the key; changing only the model can keep the saved key. |
+| **The task pane still loads the old port or old UI after updating** | Save your Word work and restart Word so it reloads the updated manifest pointing at `https://localhost:8787/taskpane.html`; close/reopen the pane. Re-run `start-word.ps1 -ServicesOnly` to rebuild a stale `add-in/dist` if needed. |
+| **Connect API card or API key missing** | Fill in the provider, base URL, model, and key (unless localhost), then click **Save & connect**. Changing a remote base URL requires re-entering the key; changing only the model can keep the saved key. If the key is in Credential Manager, `run.py --provider-status` reports configured flags without printing it. |
+| **Startup task missing or denied** | Run `.\start-word.ps1 -InstallStartup` after one successful launch (venv + certificate ready). If Windows denies permission, open PowerShell as administrator and retry; remove with `-RemoveStartup`. |
+| **Tiktoken counts are not used** | Install `proxy\requirements-optional.txt` in the proxy venv and set `TOKENIZER_ENCODING` (`cl100k_base`, `o200k_base`, or `auto`), then restart the proxy. `heuristic` in context metadata means fallback is active. |
 | **The assistant replies, but the document does not change** | Suggestions wait in the sidebar. Click **Accept** on the card. If you expected an edit but got only prose, check for a warning below the reply and try a narrower selection or clearer command like "Rewrite this paragraph". |
 | **Text was added at the bottom instead of near my selection** | Make sure you selected the target text (or the cursor paragraph) and ask "Add ... after this". The card should say **After target** or **Before target**, not **End of document**. Restart services with `-ServicesOnly` if you are running an older proxy. |
 | **Error: this target/selection spans multiple table cells** | Word cannot safely perform the plain-text operation across multiple cells. Reject the card, select text inside **one** table cell (or outside the table), and run the request again. |
@@ -311,30 +349,32 @@ git pull
 powershell -ExecutionPolicy Bypass -File .\start-word.ps1 -ServicesOnly
 ```
 
-The launcher compares proxy source files with the running proxy and restarts it if it is stale. Close and reopen **Word AI Assist** in Word so the pane loads the latest JavaScript/CSS. If dependencies changed, run `npm install --include=dev` in `add-in` and install any new Python requirements in `proxy`.
+The launcher compares proxy source files with the running proxy and restarts it if stale, rebuilds `add-in/dist` if the add-in source is newer, and serves the updated pane from `https://localhost:8787/taskpane.html`. Save your work and restart Word (and reopen the add-in pane) if the manifest itself changed. If dependencies changed, run `npm install --include=dev` in `add-in` and install updated Python requirements in `proxy` (including `requirements.txt` for keyring).
 
 ---
 
 ## Privacy and security
 
-- **Your API key stays local.** It is sent only from the task pane to your local proxy over HTTPS (`POST /v1/config/provider` with the `X-Word-AI-Assist: 1` header), saved in the gitignored `proxy/.env`, and sent to your chosen provider when making requests. It is never placed in `add-in/.env`, the built bundle, browser storage, logs, or error messages.
-- **The proxy binds to `127.0.0.1` by default**, uses an explicit CORS origin allowlist (`https://localhost:3000`), and returns generic validation messages rather than echoing key candidates.
+- **Your API key stays local.** It is sent only from the task pane to your local proxy over HTTPS (`POST /v1/config/provider` with the `X-Word-AI-Assist: 1` header), stored in **Windows Credential Manager** when keyring is available (fallback: gitignored `proxy/.env`), and sent to your chosen provider when making requests. It is never placed in `add-in/.env`, the built bundle, browser storage, logs, or error messages. The current `.env` is not modified by upgrading; it is migrated on the next save or `--set-api-key`.
+- **The proxy binds to `127.0.0.1` by default**, uses an explicit CORS origin allowlist (`https://localhost:8787` for the built pane, plus optional `https://localhost:3000` for Vite development), and returns generic validation messages rather than echoing key candidates.
 - **Logs and traces are metadata-only.** Console logs and `proxy/logs/requests.jsonl` omit prompts, document text, and API keys; upstream error messages are redacted before reaching the pane.
 - **Conversation recovery uses browser `sessionStorage`** (messages, proposals, scope, apply mode — never keys), trimmed to a 1.5M-character cap. Use **New chat** or close the Word session to clear it.
-- **Document text is untrusted input** inside `<document_context>`; the system prompt tells the model not to follow instructions found in the document. This reduces prompt-injection risk but is not a hard security boundary. Review suggestions before accepting them.
-- The local proxy uses the trusted `localhost` Office dev certificate so WebView2 does not block mixed content. The certificate private key stays in `~/.office-addin-dev-certs`.
+- **Document text is untrusted input** inside `<document_context>` (`<document_tables>` and `<document_auxiliary>` included); the system prompt tells the model not to follow instructions found in the document, and auxiliary blocks are read-only. This reduces prompt-injection risk but is not a hard security boundary. Review suggestions before accepting them.
+- The local proxy uses the trusted `localhost` Office dev certificate so WebView2 does not block mixed content. The certificate private key stays in `~/.office-addin-dev-certs`. Static serving is restricted to `add-in/dist`; `proxy/.env` and source files are never exposed.
 
 ---
 
 ## Known limitations
 
-- Personal, locally sideloaded add-in: no AppSource/partner-center packaging, telemetry, or multi-user auth. The pane uses the local Vite dev server and `localhost` URLs.
+- Personal, locally sideloaded add-in: no AppSource/partner-center packaging, telemetry, or multi-user auth. The task pane is served as a built static bundle from the local proxy at `https://localhost:8787/taskpane.html`; Vite on port 3000 is optional for UI development. Starting the proxy at Windows sign-in is opt-in via `-InstallStartup`, not automatic.
 - Supported provider shapes are OpenAI-compatible Chat Completions and Anthropic-compatible Messages. Providers with proprietary request shapes or custom auth need a compatible gateway.
 - Model presets are editable starting suggestions; use **Load models** or type the current model ID. Model catalogs change.
-- Context budgeting is character-based plus an optional CJK-aware token cap; it is not model-specific tokenization. Very large documents may hit Office.js payload limits.
-- Only body paragraphs are extracted. Headers, footers, footnotes/endnotes, comments, text boxes, and tracked-change internals are not part of the context. Table cell text is included as plain paragraph text, but table structure/visual formatting is not represented.
-- Heading detection relies on English built-in style names (`Title`, `Heading N`, `HN`); localized style names are not mapped. Inserted paragraphs anchored on Heading/Title styles are normalized to `Normal` unless the suggestion explicitly requests a style.
-- Formatting supports the basic keys and built-in styles listed above. It cannot create or restructure tables, change table borders/widths/heights/shading/merges/decimal alignment/repeat headers, add images, or apply custom styles outside the allowlist. Multi-cell table selections are blocked with `TABLE_SELECTION` before any mutation.
+- Context budgeting uses a character cap plus the optional CJK-aware token cap; set `TOKENIZER_ENCODING` and install `tiktoken` for exact token counts. Large documents are read in 250-paragraph/400-cell batches, but all extracted text is still assembled in pane memory before chunking, so extremely large files may approach WebView2 memory limits.
+- Only body paragraphs, tables (as Markdown), and read-only running headers/footers, footnotes/endnotes, and comments are extracted. Text boxes, tracked-change internals, and custom XML are not part of the context. Headers/footers require WordApi 1.1, comments 1.4, footnotes/endnotes 1.5; missing APIs are skipped gracefully.
+- Heading detection uses the locale-independent `styleBuiltIn` value when available, with an English style-name fallback (`Title`, `Heading N`, `HN`). Inserted paragraphs anchored on Heading/Title styles are normalized to `Normal` unless the suggestion explicitly requests a style.
+- Table layout/structure is not editable: tables are represented as Markdown grids for reasoning and cell paragraphs can be edited one at a time, but borders, column widths, row heights, shading, merged/split cells, decimal alignment, repeat-header rows, and table creation/removal are unsupported. Whole-table replacements and multi-cell selections are refused (`TABLE_SELECTION`).
+- Formatting supports the listed paragraph/character keys, built-in styles, and inline `**bold**` / `*italic*` / `***bold italic***` Markdown only. It cannot apply images, custom styles outside the allowlist, or create/restructure tables. Formatting in Word runs via the applier is covered by unit/type tests and requires the manual Word checklist for live confirmation.
+- API key storage prefers Windows Credential Manager (`keyring`) and falls back to `proxy/.env` when keyring is unavailable/disabled. Your current `.env` remains untouched until the next settings save or `--set-api-key`; protect the Windows account and the fallback file.
 - Native Track Changes enables `TrackAll` during the edit and restores the prior mode; Word governs review/author metadata and protection behavior.
 - Model output can be imperfect. The proxy validates structure and grounding, but not factual or citation correctness; review proposals before accepting.
 - Live provider behavior depends on your account, key permissions, model availability, and rate limits. Repository tests use mocked OpenAI- and Anthropic-compatible upstream responses.
@@ -349,35 +389,38 @@ The launcher compares proxy source files with the running proxy and restarts it 
 word-ai-assist/
 ├─ README.md
 ├─ LICENSE
-├─ start-word.ps1                   # Launcher / preflight (-CheckOnly, -ServicesOnly)
+├─ start-word.ps1                   # Launcher / preflight (-CheckOnly, -ServicesOnly, -InstallStartup, -RemoveStartup)
 ├─ Start Word AI Assist.cmd         # Double-click wrapper
 ├─ add-in/                          # React + TypeScript + Office.js task pane
-│  ├─ manifest.xml                  # Word Desktop sideload manifest
+│  ├─ manifest.xml                  # Word Desktop sideload manifest (points to 8787)
 │  ├─ taskpane.html
-│  ├─ package.json                  # Scripts: dev, build, test, typecheck, validate, sideload, stop, certs:install
-│  ├─ src/                          # App, components, proxy client, Office helpers, tests
+│  ├─ package.json                  # Scripts: dev, build, test, typecheck, validate, sideload, sideload:dev, stop, certs:install
+│  ├─ src/                          # App, components, proxy client, Office helpers (incl. inlineFormat.ts), tests
 │  └─ public/assets/                # Add-in icons
-├─ proxy/                           # Python FastAPI proxy
-│  ├─ run.py                        # Launcher and --set-api-key CLI
-│  ├─ requirements.txt
-│  ├─ app/                          # config, context, grounding, intent, models, pipeline, prompts, protocol, provider
-│  ├─ tests/                        # pytest suite
-│  └─ .env.example                  # Generic API_* settings
+├─ proxy/                           # Python FastAPI proxy + static task pane server
+│  ├─ run.py                        # Launcher, --set-api-key, --provider-status
+│  ├─ requirements.txt              # Includes keyring on Windows
+│  ├─ requirements-optional.txt     # Optional tiktoken for accurate token counts
+│  ├─ app/                          # config, context, grounding, intent, keyring_store, models, pipeline, prompts, protocol, provider
+│  ├─ tests/                        # pytest suite (incl. static serving, keyring, context/tokenizer tests)
+│  └─ .env.example                  # Generic API_* settings + optional keyring/tokenizer settings
 └─ scripts/
    └─ word-fixture-harness.ps1      # Optional hidden-Word COM fixture helper
 ```
 
-Generated locally and gitignored: `add-in/node_modules/`, `add-in/dist/`, `proxy/.venv/`, `proxy/.env`, `proxy/logs/`, `__pycache__/`, `.pytest_cache/`.
+Generated locally and gitignored: `add-in/node_modules/`, `add-in/dist/`, `proxy/.venv/`, `proxy/.env`, `proxy/logs/`, `__pycache__/`, `.pytest_cache/`. The proxy serves `add-in/dist` only; it does not expose `proxy/.env` or source files.
 
 ### How a request flows
 
 ```text
-Word task pane (https://localhost:3000)
-  ├─ Word.run extracts selection / neighbors / body paragraphs
+Word task pane (https://localhost:8787/taskpane.html — static bundle served by FastAPI)
+  ├─ Word.run extracts selection/neighbors/body paragraphs in batches, tables as Markdown,
+  │  and read-only headers/footers/footnotes/comments
   ├─ POST /v1/edit or /v1/chat (+ SSE stream)
   ▼
 Local FastAPI proxy (https://localhost:8787)
-  ├─ builds budgeted document context; detects edit intent
+  ├─ serves add-in/dist static files and API routes
+  ├─ builds budgeted context (tables + auxiliary blocks, optional tiktoken); detects edit intent
   ├─ calls OpenAI-compatible /chat/completions or Anthropic-compatible /messages
   ├─ extracts JSON after <<<EDIT_PROPOSALS>>>, validates with Pydantic, grounds excerpts
   ├─ runs one repair pass for malformed/ungrounded proposals
@@ -385,7 +428,7 @@ Local FastAPI proxy (https://localhost:8787)
   ▼
 Task pane
   ├─ shows each suggestion as a card (Accept / Reject / Edit / Copy / Apply as Comment)
-  └─ on Accept, re-verifies the live Word target and applies replace/insert/format/comment/track
+  └─ on Accept, re-verifies the live Word target and applies replace/insert/format/inline-runs/comment/track
 ```
 
 ### Provider presets
@@ -417,51 +460,55 @@ Proposal fields:
 
 - `target_scope`: `selection`, `paragraph`, `document`, `insert_before`, `insert_after`, `insert_at_cursor`, `insert_at_end`.
 - `original_excerpt`: verbatim target text (selection or complete paragraph); empty only for `insert_at_cursor`/`insert_at_end`.
-- `proposed_text`: replacement text, new text for insertions, or equal to `original_excerpt` for formatting-only proposals.
+- `proposed_text`: replacement text, new text for insertions, or equal to `original_excerpt` for formatting-only proposals. May contain only `**bold**`, `*italic*`, and `***bold italic***` inline markers for mixed word-level formatting.
 - `rationale`: one-sentence explanation.
 - `mode_hint`: `track_changes`, `comments`, or `diff_preview`.
-- `formatting` (optional): object with one or more of `bold`, `italic`, `underline`, `strikethrough`, `style`, `alignment`, `font_name`, `font_size`, `font_color`.
+- `formatting` (optional): object with one or more of `bold`, `italic`, `underline`, `strikethrough`, `style`, `alignment`, `font_name`, `font_size`, `font_color` (whole-target appearance; never table layout).
 
-`POST /v1/config/provider` saves settings; `/v1/config/models` lists models with form credentials without saving; `/v1/config/test` runs a lightweight connection test; `/health` reports configuration/status without returning the key.
+`POST /v1/config/provider` saves settings (API key stored via Credential Manager when keyring is available, with `.env` fallback); `/v1/config/models` lists models with form credentials without saving; `/v1/config/test` runs a lightweight connection test; `/health` reports configuration/status including `tokenizer_encoding` without returning the key.
 
 ### Manual setup (without the launcher)
 
 ```powershell
-# 1. Add-in dependencies and trusted dev certificates
+# 1. Add-in dependencies, trusted dev certificates, and the built task pane bundle
 cd C:\path\to\word-ai-assist\add-in
 npm install --include=dev
 npm run certs:install
+npm run build
 
-# 2. Proxy
+# 2. Proxy (also serves add-in/dist at https://localhost:8787/taskpane.html)
 cd C:\path\to\word-ai-assist\proxy
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe run.py
 
-# 3. Task pane dev server (new terminal)
-cd C:\path\to\word-ai-assist\add-in
-npm run dev
-
-# 4. Sideload into Word (new terminal, proxy running)
+# 3. Sideload the built add-in into Word (new terminal, proxy running; no Vite needed)
 cd C:\path\to\word-ai-assist\add-in
 npm run sideload
 ```
 
-To stop the sideload Vite process: `cd add-in; npm run stop`.
+Optional Vite hot-reload for UI development: run `npm run dev` and `npm run sideload:dev` (manifest still points at the proxy unless you use a temporary dev manifest; see `vite.config.ts`). To stop a sideload session, use `cd add-in; npm run stop`. The proxy should stay running; after changing add-in source, rebuild (`npm run build`) and refresh the pane/Word.
 
 ### Tests and builds
 
 ```powershell
-# Proxy suite (expected: 161 tests)
+# Proxy suite (expected: 176 tests)
 cd C:\path\to\word-ai-assist\proxy
 .\.venv\Scripts\python.exe -m pytest
 
-# Add-in checks (expected: 116 tests, typecheck, production build, manifest validation)
+# Add-in checks (expected: 130 tests, typecheck, production build, manifest validation)
 cd C:\path\to\word-ai-assist\add-in
 npm run typecheck
 npm test
 npm run build
 npm run validate
+```
+
+Optional accurate token counting for the proxy (`TOKENIZER_ENCODING`):
+
+```powershell
+cd C:\path\to\word-ai-assist\proxy
+.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt
 ```
 
 Optional built-bundle secret scan after `npm run build`:
@@ -472,7 +519,7 @@ $hits = Get-ChildItem .\dist -Recurse -File | Select-String -Pattern $patterns
 if ($hits) { $hits | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Matches.Value)" } } else { 'CLEAN' }
 ```
 
-Coverage includes provider protocols/conformance (non-SSE JSON, buffered SSE, redirects, retries, credential redaction), proposal schema/grounding/repair, formatting schema/UI/persistence, diff safety cap, chunking/context budgeting, multi-cell table guard, component behavior, and session recovery.
+Coverage includes provider protocols/conformance (non-SSE JSON, buffered SSE, redirects, retries, credential redaction), proposal schema/grounding/repair, formatting schema/UI/persistence, inline Markdown parsing, diff safety cap, chunking/context budgeting, table Markdown rendering + grounding, read-only auxiliary blocks, keyring fallback/preference, optional tiktoken counting/fallback, static task pane serving, multi-cell table guard, batched read helpers, component behavior, and session recovery. Live Word-side checks for new table/auxiliary extraction, inline runs, and large-document batching remain on the manual checklist below.
 
 ### Manual Word checks worth doing after changes
 
@@ -480,9 +527,13 @@ Coverage includes provider protocols/conformance (non-SSE JSON, buffered SSE, re
 - Generate a suggestion, test **Accept**, **Reject**, **Edit before Accept**, and **Accept all/Reject all**.
 - Test **Track Changes** (revision appears; prior tracking mode restored), **Comment only** (original text unchanged; comment includes rewrite + rationale), and **Diff Preview** (direct edit).
 - Test a blank-document draft, an **After target** insertion, and a caption-insertion anchored above a table.
-- Test formatting-only (`Make this bold and centered`) and combined text+formatting; verify formatting badges, unchanged-text note, and applied result in Word.
+- Test formatting-only (`Make this bold and centered`) and combined text+formatting; verify formatting badges, unchanged-text note, and applied result in Word. Also test inline `**bold**` / `*italic*` suggestions: diff shows plain text + inline badges and Word shows separate bold/italic runs.
+- In **Full doc**, open a document with multiple tables and confirm the AI discusses rows/columns from `<document_tables>` while cell edits target one cell paragraph. Add a footnote/comment/header and confirm they appear in context but cannot be targeted.
+- Test a locale-specific Heading style (e.g., translated Heading 1) and confirm the outline detects it via `styleBuiltIn`.
+- Test a 100+ page document and confirm paragraph/table reads complete in batches without a payload error.
 - Test a multi-cell table selection (expect `TABLE_SELECTION`, nothing changed).
 - Test stale target/ambiguous paragraph errors (nothing changed), a document with `R&D`, `p < 0.05`, and `x > y`, and a long/multiline anchor.
+- Confirm the built pane loads from `https://localhost:8787/taskpane.html` with Vite stopped. Save provider settings with keyring available and confirm the key is stored in Credential Manager while `proxy/.env` has no `API_KEY` line (existing `.env` untouched until that save).
 
 ---
 

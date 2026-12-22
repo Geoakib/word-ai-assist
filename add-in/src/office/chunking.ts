@@ -5,26 +5,35 @@ export const CHUNK_TARGET_CHARS = 1_400;
 export const CHUNK_MAX_CHARS = 2_200;
 export const MAX_OUTLINE_ENTRIES = 300;
 
-export function detectHeadingLevel(style: string | undefined): number | null {
-  const normalized = (style ?? "").trim().toLowerCase();
-  if (!normalized) {
-    return null;
+export function detectHeadingLevel(style: string | undefined, styleBuiltIn?: string | undefined): number | null {
+  for (const candidate of [styleBuiltIn, style]) {
+    const normalized = (candidate ?? "").trim().toLowerCase();
+    if (!normalized) {
+      continue;
+    }
+    if (normalized === "title") {
+      return 0;
+    }
+    const match = /^heading\s*([1-9])$/.exec(normalized) ?? /^h([1-9])$/.exec(normalized);
+    if (match) {
+      return Number(match[1]);
+    }
   }
-  if (normalized === "title") {
-    return 0;
-  }
-  const match = /^heading\s*([1-9])$/.exec(normalized) ?? /^h([1-9])$/.exec(normalized);
-  return match ? Number(match[1]) : null;
+  return null;
 }
 
-export function buildOutline(paragraphs: string[], styles: string[]): OutlineEntry[] {
+export function buildOutline(
+  paragraphs: string[],
+  styles: string[],
+  builtInStyles?: string[],
+): OutlineEntry[] {
   const outline: OutlineEntry[] = [];
   for (let index = 0; index < paragraphs.length; index += 1) {
     const text = (paragraphs[index] ?? "").trim();
     if (!text) {
       continue;
     }
-    const level = detectHeadingLevel(styles[index]);
+    const level = detectHeadingLevel(styles[index], builtInStyles?.[index]);
     if (level === null) {
       continue;
     }
