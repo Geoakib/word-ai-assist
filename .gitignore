@@ -1,0 +1,23 @@
+# Environment files (never commit keys)
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+
+# Dependencies / build output
+**/node_modules/
+**/dist/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.pyc
+**/*.tsbuildinfo
+**/coverage/
+**/.vite/
+
+# Local tooling
+.commandcode/
+proxy/logs/
+*.tmp
+.DS_Store
