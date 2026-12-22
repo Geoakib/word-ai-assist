@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from app.models import MAX_PROPOSALS_PER_REPLY
 from app.protocol import (
     ProposalFormatError,
     ProposalStreamSplitter,
@@ -98,7 +99,7 @@ def test_parse_envelope_rejects_extra_fields_and_too_many_proposals() -> None:
             "rationale": "Clarity",
             "mode_hint": "diff_preview",
         }
-        for i in range(9)
+        for i in range(MAX_PROPOSALS_PER_REPLY + 1)
     ]
     with pytest.raises(ProposalFormatError):
         parse_envelope(json.dumps(too_many))
@@ -298,6 +299,23 @@ def test_finalize_keeps_insertion_whose_content_equals_its_anchor() -> None:
     assert len(records) == 1
     assert records[0].target_scope == "insert_after"
     assert records[0].proposed_text == "Repeat this sentence."
+
+
+def test_parse_envelope_accepts_many_table_caption_proposals_up_to_limit() -> None:
+    envelope = sample_envelope()
+    envelope["proposals"] = [
+        {
+            "target_scope": "insert_after",
+            "original_excerpt": f"Section {i}",
+            "proposed_text": f"Table {i}. Description.",
+            "rationale": f"Adds a caption for table {i}.",
+            "mode_hint": "track_changes",
+        }
+        for i in range(20)
+    ]
+    parsed = parse_envelope(json.dumps(envelope))
+    assert len(parsed.proposals) == 20
+    assert len(parsed.proposals) <= MAX_PROPOSALS_PER_REPLY
 
 
 def test_parse_envelope_accepts_formatting_actions() -> None:

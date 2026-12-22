@@ -103,6 +103,25 @@ def test_surrounding_context_includes_relevant_tables_and_respects_budget() -> N
     assert tiny.meta["tables_total"] == 1
 
 
+def test_full_document_table_budget_includes_larger_table_payloads() -> None:
+    rows = [[f"Household row {i} " + ("detail " * 5), f"value-{i}"] for i in range(100)]
+    context = make_context(
+        scope="full_document",
+        selection="",
+        selection_chars=0,
+        context_fallback="full_document",
+        cursor_paragraph="",
+        chunks=[],
+        tables=[{"id": "table-1", "rows": rows, "truncated": False}],
+    )
+    prepared = prepare_context(context, "household rows", 20_000)
+
+    assert prepared.meta["tables_used"] == 1
+    assert prepared.meta["truncated"] is False
+    assert "| Household row 99 " in prepared.text
+    assert len(prepared.text) <= 20_000
+
+
 def test_full_document_renders_auxiliary_blocks_as_read_only_reference() -> None:
     context = make_context(
         scope="full_document",

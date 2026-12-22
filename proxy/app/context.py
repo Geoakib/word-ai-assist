@@ -705,7 +705,7 @@ def _prepare_full_document(
                 available_for_reference = max(0, available_for_reference - len(auxiliary_section) - 1)
     truncated = truncated or auxiliary_truncated
 
-    table_budget = min(8_000, available_for_reference)
+    table_budget = min(24_000, available_for_reference)
     tables_section = ""
     tables_used = 0
     tables_truncated = False

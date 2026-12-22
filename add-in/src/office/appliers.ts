@@ -291,6 +291,7 @@ export async function applyProposal(
         range: Word.Range;
         target: "selection" | "paragraph" | "search" | "matched_text";
         headingStyle?: boolean;
+        paragraph?: Word.Paragraph;
       }> => {
         const currentSelectionText = canonicalText(selection.text);
         if (currentSelectionText.trim().length > 0 && excerptMatches(currentSelectionText, excerpt)) {
@@ -316,6 +317,7 @@ export async function applyProposal(
               range: paragraph.getRange(Word.RangeLocation.content),
               target: "paragraph",
               headingStyle: isHeadingStyleName(String(paragraph.styleBuiltIn ?? "")),
+              paragraph,
             };
           }
           return { range: await findUniqueSearchRange(context, document.body, excerpt, snapshot), target: "search" };
@@ -451,6 +453,7 @@ export async function applyProposal(
 
       let targetRange: Word.Range | null = null;
       let tableGuardRange: Word.Range | null = null;
+      let paragraphInsertion: { paragraph: Word.Paragraph; insertBefore: boolean } | null = null;
       let target: ApplyResult["target"] = "selection";
       let effectiveText = replacement;
       let normalizeInsertedStyle = false;
@@ -491,7 +494,14 @@ export async function applyProposal(
           targetRange = resolved.range.getRange(
             insertBefore ? Word.RangeLocation.start : Word.RangeLocation.end,
           );
-          if (resolved.target === "paragraph") {
+          if (resolved.target === "paragraph" && resolved.paragraph) {
+            normalizeInsertedStyle = Boolean(resolved.headingStyle);
+            // Create a real new paragraph instead of inserting a leading paragraph mark
+            // at the end of the anchor paragraph (Word can swallow that mark and append
+            // the caption to the existing line).
+            paragraphInsertion = { paragraph: resolved.paragraph, insertBefore };
+            effectiveText = replacement.replace(/^\n+/, "").replace(/\n+$/, "");
+          } else if (resolved.target === "paragraph") {
             normalizeInsertedStyle = Boolean(resolved.headingStyle);
             effectiveText = insertBefore
               ? /\n$/.test(replacement)
@@ -562,6 +572,20 @@ export async function applyProposal(
 
       const effectiveSegments = parseInlineMarkdown(effectiveText);
       const applyInlineFormatting = effectiveSegments.some((segment) => segment.bold || segment.italic);
+      const insertForProposal = (baseRange: Word.Range): Word.Range[] => {
+        if (!paragraphInsertion) {
+          return insertSegments(baseRange, effectiveSegments, normalizeInsertedStyle, applyInlineFormatting);
+        }
+        const insertedParagraph = paragraphInsertion.paragraph.insertParagraph(
+          "",
+          paragraphInsertion.insertBefore ? Word.InsertLocation.before : Word.InsertLocation.after,
+        );
+        if (normalizeInsertedStyle && isWordApiSupported("1.3")) {
+          insertedParagraph.styleBuiltIn = "Normal";
+        }
+        const paragraphContent = insertedParagraph.getRange(Word.RangeLocation.content);
+        return insertSegments(paragraphContent, effectiveSegments, false, applyInlineFormatting);
+      };
 
       if (!trackChanges) {
         if (formattingOnly) {
@@ -569,7 +593,7 @@ export async function applyProposal(
           await context.sync();
           return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
         }
-        const insertedRanges = insertSegments(targetRange, effectiveSegments, normalizeInsertedStyle, applyInlineFormatting);
+        const insertedRanges = insertForProposal(targetRange);
         await applyFormattingToInserted(insertedRanges);
         await context.sync();
         return { outcome: "applied", target, tracked: false } satisfies ApplyResult;
@@ -593,12 +617,7 @@ export async function applyProposal(
           await applyFormattingToRange(targetRange);
           await context.sync();
         } else {
-          const insertedRanges = insertSegments(
-            targetRange,
-            effectiveSegments,
-            normalizeInsertedStyle,
-            applyInlineFormatting,
-          );
+          const insertedRanges = insertForProposal(targetRange);
           await applyFormattingToInserted(insertedRanges);
           await context.sync();
         }

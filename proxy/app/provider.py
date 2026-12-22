@@ -496,10 +496,12 @@ class ProviderClient:
         system: str,
         messages: list[dict[str, str]],
         session_id: str,
+        *,
+        max_tokens_override: int | None = None,
     ) -> AsyncIterator[UpstreamEvent]:
         protocol = self.protocol
         url = self._endpoint(protocol)
-        payload = self._payload(protocol, system, messages, stream=True)
+        payload = self._payload(protocol, system, messages, stream=True, max_tokens_override=max_tokens_override)
         headers = self._headers(protocol, session_id, stream=True)
         attempts = self.settings.max_retries + 1
 

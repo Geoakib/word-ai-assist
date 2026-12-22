@@ -109,6 +109,11 @@ export interface ContextMeta {
   outline_entries: number;
   outline_truncated?: boolean;
   surrounding_paragraphs_used: number;
+  tables_total?: number;
+  tables_used?: number;
+  auxiliary_blocks_total?: number;
+  auxiliary_blocks_used?: number;
+  tokenizer?: string;
 }
 
 export type BuiltInStyleName =

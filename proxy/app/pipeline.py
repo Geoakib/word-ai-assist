@@ -35,6 +35,16 @@ _NO_EDIT_WARNING = "The model did not return a grounded edit proposal, so nothin
 _INVALID_PROPOSAL_WARNING = (
     "The model's suggestion could not be validated, so nothing was changed. Try rephrasing the request."
 )
+_OUTPUT_TRUNCATED_WARNING = (
+    "The model reached its output token limit before returning a usable suggestion. "
+    "Increase API_MAX_TOKENS (for example 16384 for reasoning models) or ask for fewer edits at a time "
+    "(at most 24 suggestions are returned per reply)."
+)
+_RETRY_OUTPUT_BUDGET_MIN = 16_384
+
+
+def _retry_output_budget(settings: Settings) -> int:
+    return max(settings.max_tokens, _RETRY_OUTPUT_BUDGET_MIN)
 
 
 def _merge_usage(usage: dict[str, int | None], event: UsageUpdate) -> None:
@@ -53,10 +63,12 @@ async def _attempt_repair(
     session_id: str,
     user_request: str = "",
     original_payload: str = "",
+    *,
+    max_tokens: int | None = None,
 ) -> tuple[ProposalEnvelope | None, str | None]:
     system, messages = build_repair_messages(prepared, draft, validation_error, user_request, original_payload)
     try:
-        raw = await client.complete(system, messages, session_id)
+        raw = await client.complete(system, messages, session_id, max_tokens=max_tokens)
         repaired = parse_envelope(raw)
         grounding_errors = validate_grounding(repaired, context, user_request)
         if grounding_errors:
@@ -131,40 +143,71 @@ async def run_assistant_stream(
     proposal_count = 0
     repaired = False
     warning_codes: list[str] = []
+    draft = ""
+    json_text: str | None = None
+    max_tokens_override: int | None = None
 
-    try:
-        async for event in client.stream_chat(system, messages, request.session_id):
-            if isinstance(event, TextDelta):
-                upstream_text_received = True
-                for piece in splitter.feed(event.text):
-                    if piece:
-                        draft_parts.append(piece)
-                        yield ("delta", {"text": piece})
-            elif isinstance(event, UsageUpdate):
-                _merge_usage(usage, event)
-            elif isinstance(event, FinishUpdate):
-                if event.reason:
-                    finish_reason = event.reason
-    except ProviderError as exc:
-        logger.warning(
-            "request_id=%s kind=%s upstream failure code=%s status=%s retryable=%s",
-            request_id, generation_kind, exc.code, exc.status, exc.retryable,
-        )
-        trace.update(
-            error={"code": exc.code, "message": exc.message, "status": exc.status},
-            completed=False,
-            finish_reason=finish_reason,
-        )
-        trace.emit()
-        yield ("error", exc.to_public())
-        return
+    for stream_attempt in range(2):
+        splitter = ProposalStreamSplitter()
+        draft_parts = []
+        finish_reason = None
+        upstream_text_received = False
+        try:
+            async for event in client.stream_chat(
+                system,
+                messages,
+                request.session_id,
+                max_tokens_override=max_tokens_override,
+            ):
+                if isinstance(event, TextDelta):
+                    upstream_text_received = True
+                    for piece in splitter.feed(event.text):
+                        if piece:
+                            draft_parts.append(piece)
+                            yield ("delta", {"text": piece})
+                elif isinstance(event, UsageUpdate):
+                    _merge_usage(usage, event)
+                elif isinstance(event, FinishUpdate):
+                    if event.reason:
+                        finish_reason = event.reason
+        except ProviderError as exc:
+            logger.warning(
+                "request_id=%s kind=%s upstream failure code=%s status=%s retryable=%s",
+                request_id, generation_kind, exc.code, exc.status, exc.retryable,
+            )
+            trace.update(
+                error={"code": exc.code, "message": exc.message, "status": exc.status},
+                completed=False,
+                finish_reason=finish_reason,
+            )
+            trace.emit()
+            yield ("error", exc.to_public())
+            return
 
-    remaining_prose, json_text = splitter.finish()
-    if remaining_prose:
-        draft_parts.append(remaining_prose)
-        yield ("delta", {"text": remaining_prose})
+        remaining_prose, json_text = splitter.finish()
+        if remaining_prose:
+            draft_parts.append(remaining_prose)
+            yield ("delta", {"text": remaining_prose})
+        draft = "".join(draft_parts)
 
-    draft = "".join(draft_parts)
+        if finish_reason == "length" and not draft and stream_attempt == 0:
+            retry_budget = _retry_output_budget(settings)
+            if retry_budget > settings.max_tokens:
+                logger.warning(
+                    "request_id=%s model hit output limit during hidden reasoning with no visible text; "
+                    "retrying with max_tokens=%s (configured %s)",
+                    request_id,
+                    retry_budget,
+                    settings.max_tokens,
+                )
+                yield (
+                    "status",
+                    {"message": "The model reached its output limit while reasoning; retrying with a larger budget…"},
+                )
+                max_tokens_override = retry_budget
+                continue
+        break
+
     saw_marker = json_text is not None
     envelope: ProposalEnvelope | None = None
     validation_error: str | None = None
@@ -210,6 +253,9 @@ async def run_assistant_stream(
             "The JSON object contained no usable edit proposals; at least one grounded proposal is required."
         )
         trace.update(repair_attempted=True, repair_validation_error=repair_error)
+        repair_max_tokens = (
+            _retry_output_budget(settings) if finish_reason == "length" else None
+        )
         repaired_envelope, failure = await _attempt_repair(
             client,
             prepared,
@@ -219,6 +265,7 @@ async def run_assistant_stream(
             request.session_id,
             user_request,
             json_text or "",
+            max_tokens=repair_max_tokens,
         )
         if repaired_envelope is not None:
             envelope = repaired_envelope
@@ -252,7 +299,10 @@ async def run_assistant_stream(
         proposal_count += 1
         yield ("proposal", record.model_dump(mode="json"))
 
-    if not upstream_text_received and not records:
+    if finish_reason == "length" and not records and "output_truncated" not in warning_codes:
+        warning_codes.append("output_truncated")
+        yield ("warning", {"code": "output_truncated", "message": _OUTPUT_TRUNCATED_WARNING})
+    elif not upstream_text_received and not records:
         warning_codes.append("empty_response")
         yield (
             "warning",

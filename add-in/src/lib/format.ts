@@ -137,9 +137,15 @@ export function describePendingContext(stats: ContextStats): string {
 }
 
 export function describeContextMeta(meta: ContextMeta): string {
+  const tableInfo =
+    (meta.tables_total ?? 0) > 0 ? ` · ${meta.tables_used ?? 0}/${meta.tables_total} tables` : "";
+  const auxiliaryInfo =
+    (meta.auxiliary_blocks_total ?? 0) > 0
+      ? ` · ${meta.auxiliary_blocks_used ?? 0}/${meta.auxiliary_blocks_total} reference blocks`
+      : "";
   if (meta.scope === "full_document") {
     const chunks = `${meta.chunks_used}/${meta.chunks_total} chunks`;
-    return `Full document · ${chunks} · ${formatCount(meta.included_chars)} chars${meta.truncated ? " · trimmed to budget" : ""}`;
+    return `Full document · ${chunks} · ${formatCount(meta.included_chars)} chars${tableInfo}${auxiliaryInfo}${meta.truncated ? " · trimmed to budget" : ""}`;
   }
   const target =
     meta.fallback === "cursor_paragraph" || meta.target_kind === "cursor_paragraph"
@@ -151,5 +157,5 @@ export function describeContextMeta(meta: ContextMeta): string {
     meta.scope === "surrounding" && meta.surrounding_paragraphs_used > 0
       ? ` + ${pluralize(meta.surrounding_paragraphs_used, "neighbor")}`
       : "";
-  return `${target}${neighbors} · ${formatCount(meta.selection_chars)} chars${meta.truncated ? " · truncated" : ""}`;
+  return `${target}${neighbors} · ${formatCount(meta.selection_chars)} chars${tableInfo}${auxiliaryInfo}${meta.truncated ? " · truncated" : ""}`;
 }

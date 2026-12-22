@@ -42,6 +42,7 @@ AuxiliaryBlockKind = Literal["header", "footer", "footnote", "endnote", "comment
 
 ParagraphText = Annotated[str, StringConstraints(max_length=20_000)]
 TableText = Annotated[str, StringConstraints(max_length=4_000)]
+MAX_PROPOSALS_PER_REPLY = 24
 
 
 class ChatTurn(BaseModel):
@@ -214,7 +215,7 @@ class ProposalEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     summary: str = Field(default="", max_length=2_000)
-    proposals: list[EditProposal] = Field(default_factory=list, max_length=8)
+    proposals: list[EditProposal] = Field(default_factory=list, max_length=MAX_PROPOSALS_PER_REPLY)
 
 
 class ProposalRecord(EditProposal):

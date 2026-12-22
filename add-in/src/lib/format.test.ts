@@ -53,6 +53,24 @@ describe("context labels", () => {
     ).toBe("Full document · 12/40 chunks · 18,000 chars · trimmed to budget");
   });
 
+  it("shows table and auxiliary-block usage in the context pill", () => {
+    expect(
+      describeContextMeta({
+        ...baseMeta,
+        scope: "full_document",
+        target_kind: "document",
+        chunks_total: 1,
+        chunks_used: 1,
+        included_chars: 9419,
+        tables_total: 20,
+        tables_used: 20,
+        auxiliary_blocks_total: 3,
+        auxiliary_blocks_used: 2,
+        truncated: false,
+      }),
+    ).toBe("Full document · 1/1 chunks · 9,419 chars · 20/20 tables · 2/3 reference blocks");
+  });
+
   it("describes pending context stats before the meta event arrives", () => {
     const stats: ContextStats = {
       scope: "full_document",

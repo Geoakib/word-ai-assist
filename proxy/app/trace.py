@@ -74,6 +74,11 @@ class RequestTrace:
             "chunks_used",
             "outline_entries",
             "surrounding_paragraphs_used",
+            "tables_total",
+            "tables_used",
+            "auxiliary_blocks_total",
+            "auxiliary_blocks_used",
+            "tokenizer",
         )
         self.record["context"] = {key: self._clean(meta.get(key)) for key in keys if key in meta}
 

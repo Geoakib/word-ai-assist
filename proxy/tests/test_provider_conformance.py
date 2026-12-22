@@ -412,4 +412,5 @@ def test_finish_reason_length_is_propagated_to_done_event() -> None:
     done = next(data for name, data in events if name == "done")
     assert done["finish_reason"] == "length"
     assert events[-1][0] == "done"
-    assert "warning" not in event_names(events)
+    warnings = [data for name, data in events if name == "warning"]
+    assert [warning["code"] for warning in warnings] == ["output_truncated"]

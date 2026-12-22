@@ -199,6 +199,79 @@ def test_chat_routes_anthropic_protocol_to_messages_and_streams_events() -> None
     assert "THIS REQUEST MAY BE A CONVERSATION TURN OR A DOCUMENT COMMAND" in sent["system"]
 
 
+def test_reasoning_length_truncated_stream_retries_with_larger_output_budget() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads((await request.aread()).decode("utf-8"))
+        bodies.append(body)
+        if body.get("stream") is True and len(bodies) == 1:
+            return sse_response(
+                openai_sse_chunks([], finish="length", usage={"prompt_tokens": 12, "completion_tokens": 2048})
+            )
+        payload_text = "Here is a tighter version.\n\n<<<EDIT_PROPOSALS>>>\n" + json.dumps(sample_envelope())
+        return sse_response(openai_sse_chunks([payload_text]))
+
+    with run_app(make_settings(API_MAX_TOKENS="2048"), handler) as client:
+        response = client.post("/v1/edit", json=make_payload())
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    names = event_names(events)
+    assert "status" in names
+    assert names.count("proposal") == 1
+    assert "warning" not in names
+    assert len(bodies) == 2
+    assert bodies[0]["stream"] is True
+    assert bodies[0]["max_tokens"] == 2048
+    assert bodies[1]["stream"] is True
+    assert bodies[1]["max_tokens"] == 16384
+    assert events[-1][1]["proposals_count"] == 1
+
+
+def test_repeated_length_truncation_emits_clear_output_truncated_warning() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads((await request.aread()).decode("utf-8"))
+        bodies.append(body)
+        if body.get("stream") is True:
+            return sse_response(
+                openai_sse_chunks([], finish="length", usage={"prompt_tokens": 12, "completion_tokens": 16384})
+            )
+        return httpx.Response(200, json=completion_response(""))
+
+    with run_app(make_settings(API_MAX_TOKENS="2048"), handler) as client:
+        response = client.post("/v1/edit", json=make_payload())
+
+    events = parse_sse(response.text)
+    warnings = [data for name, data in events if name == "warning"]
+    assert any(item["code"] == "output_truncated" for item in warnings)
+    assert any("API_MAX_TOKENS" in item["message"] for item in warnings)
+    assert len(bodies) == 3
+    assert bodies[2].get("stream", False) is False
+    assert bodies[2]["max_tokens"] == 16384
+
+
+def test_output_truncated_warning_is_emitted_for_truncated_prose_without_proposals() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads((await request.aread()).decode("utf-8"))
+        if body.get("stream") is True:
+            return sse_response(
+                openai_sse_chunks(["Partial analysis only."], finish="length", usage={"prompt_tokens": 30, "completion_tokens": 2048})
+            )
+        return httpx.Response(200, json=completion_response(""))
+
+    payload = make_payload(messages=[{"role": "user", "content": "Review this paragraph for clarity."}], quick_action=None)
+    with run_app(make_settings(API_MAX_TOKENS="2048"), handler) as client:
+        response = client.post("/v1/chat", json=payload)
+
+    events = parse_sse(response.text)
+    warnings = [data for name, data in events if name == "warning"]
+    assert any(item["code"] == "output_truncated" for item in warnings)
+    assert "".join(data["text"] for name, data in events if name == "delta") == "Partial analysis only."
+
+
 def test_edit_repairs_malformed_proposal_payload() -> None:
     captured_bodies: list[dict[str, Any]] = []
     broken_payload = (

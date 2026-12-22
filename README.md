@@ -180,6 +180,9 @@ Each suggestion card shows:
   - **Apply as Comment** — available outside Comment only mode where supported.
 - If there are multiple pending cards, **Accept all** and **Reject all** appear at the top.
 - Use **Regenerate** on the last reply to ask for a fresh response, **Stop** to stop streaming, and **New chat** to clear the thread.
+- **Large requests:** at most 24 suggestions come back per reply. If you ask for more than 24 edits (for example captions plus top and bottom notes for every table in a 20-table document), the assistant handles a prioritized batch, reports how many remain, and asks you to reply `continue` for the next batch. A single caption pass across 20 tables now fits in one reply. When continuing, existing captions are skipped so tables are not captioned twice. The context pill also shows `used/total tables` and reference blocks when relevant.
+- **Review/audit requests:** `Review my document`, `Check the tables`, `Audit this section`, `Proofread this`, and similar review commands are treated as document commands — the assistant returns concrete Accept/Reject suggestions for issues in the supplied content instead of lecturing you with generic how-to advice. Pure explanatory questions (`What does this mean?`, `Summarize this`, `Explain the argument`) remain conversational.
+- **Output limit:** reasoning models (such as DeepSeek reasoning variants) spend hidden reasoning tokens inside `max_tokens`. If a stream hits the token limit with no visible text, the proxy automatically retries once with at least `16384` tokens and shows an `output_truncated` warning if it still cannot finish; raise `API_MAX_TOKENS` to avoid the extra round trip.
 
 If a suggestion cannot be applied safely (for example the document changed, or the target is ambiguous), the card shows an error and **nothing is changed**.
 
@@ -188,7 +191,7 @@ If a suggestion cannot be applied safely (for example the document changed, or t
 - **In a selection**: select the anchor text, ask `Add a sentence after this`, and accept the **After target** card. Use `Add text before this` for **Before target**. Only the new text is inserted; the anchor stays intact.
 - **At the cursor**: place the cursor and ask `Insert ... here` (with no selection) for an **At cursor** card.
 - **Empty document**: choose **Full doc** and ask `Write ...`. Accept the **End of document** card.
-- **Caption above a table**: select or anchor on the non-table paragraph immediately *before* the table (such as its section heading), or ask for the caption there. Captions cannot be anchored inside a table cell or across multiple cells; they would land inside the cell instead.
+- **Caption above a table**: select or anchor on the non-table paragraph immediately *before* the table (such as its section heading), or ask for the caption there. Captions cannot be anchored inside a table cell or across multiple cells; they would land inside the cell instead. Paragraph-anchored **Before target** / **After target** insertions now create a real new paragraph with Word's `insertParagraph` API and then fill/format it, so captions start on their own line instead of merging into the end of the anchor paragraph.
 - **Comment only cannot insert**: switch to **Track Changes** or **Diff Preview** to accept insertion suggestions.
 
 ### Formatting support
@@ -287,7 +290,7 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | `API_PROTOCOL` | `auto` | `chat`, `messages`, or `auto`. |
 | `API_KEY` | empty | Provider key; required for remote providers, optional for localhost. Stored in Credential Manager when keyring is available; `.env` is the fallback. |
 | `WORD_AI_ASSIST_KEYRING` | auto | Set `off` to force `.env` storage/reading instead of Windows Credential Manager. |
-| `API_MAX_TOKENS` | `4096` | Sent as `max_tokens`. |
+| `API_MAX_TOKENS` | `4096` | Sent as `max_tokens`. Reasoning models (which stream hidden reasoning tokens) may need `16384` or more. If a stream hits `finish_reason=length` with no visible text, the proxy retries once with at least `16384` and surfaces an `output_truncated` warning if it still fails. |
 | `API_TEMPERATURE` | blank | Blank omits the parameter. Messages accepts 0–1; Chat Completions accepts 0–2. |
 | `API_TIMEOUT_SECONDS` | `120` | Upstream read timeout. |
 | `API_CONNECT_TIMEOUT_SECONDS` | `10` | Upstream connect timeout. |
@@ -327,10 +330,13 @@ Never put API keys in `add-in/.env`, any `VITE_*` variable, source code, or the 
 | **Text was added at the bottom instead of near my selection** | Make sure you selected the target text (or the cursor paragraph) and ask "Add ... after this". The card should say **After target** or **Before target**, not **End of document**. Restart services with `-ServicesOnly` if you are running an older proxy. |
 | **Error: this target/selection spans multiple table cells** | Word cannot safely perform the plain-text operation across multiple cells. Reject the card, select text inside **one** table cell (or outside the table), and run the request again. |
 | **A caption inserted into a table cell instead of above the table** | Anchor the caption on the non-table paragraph immediately before the table (for example its heading), not on table-cell text. |
+| **An earlier caption merged into the end of the preceding line** | Captions applied before the `insertParagraph` fix could be appended to the anchor paragraph (`T1 LabelTable 1…`). In Word's Review tab, reject those inserted-caption tracked revisions (or undo in Diff Preview), then reload the pane and regenerate the caption batch. New paragraph-anchored insertions start on their own line. |
 | **Provider returns 401/403** | The key was rejected or lacks access to that model/endpoint. Re-paste the key in settings, check the model ID, and confirm your provider account has credit/permission. Error messages redact the key. |
 | **Provider returns 404** | Check the base URL and protocol pairing. Chat mode uses `/chat/completions`; Messages mode uses `/messages`. Presets handle this automatically; a pasted full endpoint is normalized. |
 | **Provider says context is too long** | Choose a narrower scope (Selection or Surrounding), increase `API_CONTEXT_WINDOW_TOKENS`/`MAX_CONTEXT_CHARS`, or lower `max_tokens`. |
-| **"Suggestion could not be validated … nothing was changed"** | The model returned malformed or ungrounded proposal JSON and the single repair attempt also failed. Select a narrower target or rephrase the request. |
+| **The assistant replies with advice in the chat but shows no Accept/Reject cards** | `Review`, `check`, `audit`, `critique`, and `proofread` requests now produce grounded edit suggestions for issues found; pure explanatory questions such as `What does this mean?` or `Explain the argument` stay conversational by design. If you want edits, include a review or action verb — e.g. `Review my document`, `Check all the tables and fix their formatting`, `Make this more concise`, or `Update the captions`. For more than 24 edits, the assistant should handle a prioritized batch and ask you to reply `continue`. |
+| **The model hit its output limit / reply says nothing was changed after a long think** | Reasoning tokens count toward `API_MAX_TOKENS`. The proxy retries once with at least `16384`; if it still fails, set `API_MAX_TOKENS=16384` (or higher) in `proxy/.env` and restart, or ask for fewer edits at a time. |
+| **`"Suggestion could not be validated … nothing was changed"`** | The model returned malformed or ungrounded proposal JSON and the single repair attempt also failed. Select a narrower target or rephrase the request. |
 | **Edit says the document may have changed** | The target text no longer matches what the AI saw. Re-select the exact text and run the request again; nothing was changed. |
 | **Two identical paragraphs and an ambiguous-target error** | The add-in refuses to guess. Select the intended paragraph (or enough unique text) and retry. |
 | **Track Changes or Comment only is disabled** | Your Word build lacks WordApi 1.4. Use **Diff Preview**. |
@@ -492,11 +498,11 @@ Optional Vite hot-reload for UI development: run `npm run dev` and `npm run side
 ### Tests and builds
 
 ```powershell
-# Proxy suite (expected: 176 tests)
+# Proxy suite (expected: 198 tests)
 cd C:\path\to\word-ai-assist\proxy
 .\.venv\Scripts\python.exe -m pytest
 
-# Add-in checks (expected: 130 tests, typecheck, production build, manifest validation)
+# Add-in checks (expected: 131 tests, typecheck, production build, manifest validation)
 cd C:\path\to\word-ai-assist\add-in
 npm run typecheck
 npm test
